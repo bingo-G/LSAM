@@ -2776,6 +2776,16 @@ class VQADataset(Dataset):
                     result['raw_y_dis'] = Y_stk
                     result['raw_u_half_dis'] = U_stk
                     result['raw_v_half_dis'] = V_stk
+                    # Record the TRUE frame size of the emitted planes.
+                    # When videos of different resolutions are collated
+                    # into one batch,
+                    # _pad_and_stack zero-pads the planes to the batch max
+                    # shape; the device-side rebuild must crop back to this
+                    # size or the black padding would join UV-upsample /
+                    # resize / patch sampling and change the score.
+                    result['raw_hw_dis'] = torch.tensor(
+                        [int(Y_stk.shape[-2]), int(Y_stk.shape[-1])],
+                        dtype=torch.int64)
                     # Tag with the uv_upsample mode used by the CPU reader so
                     # that the evaluator can reproduce the exact same UV
                     # upsample on GPU (bit-exact parity with the CPU path).
@@ -2799,6 +2809,10 @@ class VQADataset(Dataset):
                     result['raw_y_ref'] = Y_stk
                     result['raw_u_half_ref'] = U_stk
                     result['raw_v_half_ref'] = V_stk
+                    # True frame size of the emitted planes; see raw_hw_dis.
+                    result['raw_hw_ref'] = torch.tensor(
+                        [int(Y_stk.shape[-2]), int(Y_stk.shape[-1])],
+                        dtype=torch.int64)
                 except Exception as _e:
                     logger.debug("[gpu_preprocess] ref raw-halves pack failed: %s", _e)
             _t_all_end = time.perf_counter()

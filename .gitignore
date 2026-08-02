@@ -33,3 +33,9 @@ weights/*
 .idea/
 .vscode/
 .DS_Store
+
+# Local experiments & reports (not part of the release)
+eval_experiments/
+parallelization_report.html
+parallelization_status_report.html
+nohup.out

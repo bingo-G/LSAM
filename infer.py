@@ -572,7 +572,13 @@ def main() -> int:
     elif args.timing and repeats > 1:
         # batch_size=1 assumed for single-pair; ceil-divide for larger batch.
         bs = max(1, int(args.batch_size))
-        _warmup = (original_row_count + bs - 1) // bs
+        # Under torchrun the DistributedSampler splits rows round-robin
+        # across ranks, so each rank only sees ceil(rows/world_size) rows
+        # per replicated pass. Scale the warmup batch count accordingly so
+        # that exactly the first replicated pass is skipped on every rank.
+        world = max(1, int(os.environ.get('WORLD_SIZE', '1') or '1'))
+        per_rank_rows = (original_row_count + world - 1) // world
+        _warmup = (per_rank_rows + bs - 1) // bs
     else:
         _warmup = 0
     forwarded += ['--timing_warmup_batches', str(_warmup)]
@@ -587,6 +593,14 @@ def main() -> int:
     sys.argv = forwarded
     from src.engine.eval_engine import main as eval_main
     eval_main()
+
+    # Under torchrun, only rank 0 performs the post-processing below
+    # (locating the results CSV, rewriting --output and cleaning up
+    # intermediate files). Running it on every rank would race: non-zero
+    # ranks could read the results CSV while rank 0 is still writing it, or
+    # delete intermediate files rank 0 is about to read.
+    if int(os.environ.get('RANK', '0') or '0') != 0:
+        return 0
 
     src_csv = _find_results_csv(output_dir)
     if src_csv is None:

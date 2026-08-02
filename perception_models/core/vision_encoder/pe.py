@@ -475,11 +475,12 @@ class VisionTransformer(nn.Module):
             .permute(0, 3, 1, 2)
             .contiguous()
         )
-############修改数据类型！
+        # Cast to float for interpolation: bfloat16 is not supported by
+        # F.interpolate on all backends; restore the original dtype after.
         original_dtype = pos_embed.dtype
         if pos_embed.dtype == torch.bfloat16:
             pos_embed = pos_embed.float()
-###################
+
 
 
 

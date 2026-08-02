@@ -123,14 +123,54 @@ own layout:
 bash scripts/run_batch.sh weights/lsam.pth pairs.csv outputs/scores.csv
 ```
 
-### 2.5 Multi-GPU
+### 2.5 Parallel execution
 
-All three modes work under `torchrun`:
+All input modes (single pair / dir-pair / manifest) support the following
+run styles, and they all produce **identical scores** — batching, worker
+counts, thread counts and multi-process runs do not change the predictions.
+
+**GPU (default).** A single GPU with parallel DataLoader workers is the
+recommended setup; workers overlap YUV reading/decoding with model forward:
+
+```bash
+python infer.py --manifest pairs.csv --eval_ckpt weights/lsam.pth \
+    --output outputs/scores.csv --num_workers 8
+```
+
+For large batches, scale across GPUs with `torchrun` — the video list is
+sharded across ranks and rank 0 writes the merged CSV:
 
 ```bash
 torchrun --nproc_per_node=4 infer.py --manifest pairs.csv \
     --eval_ckpt weights/lsam.pth --output outputs/scores.csv
 ```
+
+**CPU.** Pass `--cpu` to run without CUDA. Compute parallelism comes from
+intra-op threading — set the thread count explicitly (32 is a good default;
+letting PyTorch grab every core is usually not faster):
+
+```bash
+OMP_NUM_THREADS=32 MKL_NUM_THREADS=32 python infer.py --cpu \
+    --manifest pairs.csv --eval_ckpt weights/lsam.pth --output outputs/scores.csv
+```
+
+CPU runs can additionally use multi-process data parallelism (videos split
+across processes; keep `processes x threads` within your physical cores):
+
+```bash
+OMP_NUM_THREADS=16 MKL_NUM_THREADS=16 torchrun --nproc_per_node=2 \
+    infer.py --cpu --manifest pairs.csv \
+    --eval_ckpt weights/lsam.pth --output outputs/scores.csv
+```
+
+Ready-to-edit wrappers for all four styles live in `scripts/`
+(`run_gpu_single_video.sh`, `run_gpu_multi_video.sh`,
+`run_cpu_single_video.sh`, `run_cpu_multi_video.sh`).
+
+**Memory footprint.** Scoring a 1080p pair needs roughly 2.5 GB of GPU
+memory (per GPU process) and a few GB of host RAM; host RAM grows with
+`--num_workers` (each worker prefetches decoded frames). CPU-only runs use
+roughly 3 GB of host RAM per process.
 
 ---
 
@@ -159,7 +199,11 @@ LSAM/
 ├── configs/
 │   └── lsam.yaml              # released model configuration
 ├── scripts/
-│   └── run_batch.sh           # example batch runner
+│   ├── run_batch.sh           # example batch runner
+│   ├── run_gpu_single_video.sh
+│   ├── run_gpu_multi_video.sh # single-GPU workers / multi-GPU torchrun
+│   ├── run_cpu_single_video.sh
+│   └── run_cpu_multi_video.sh # single-process threads / multi-process
 ├── src/                       # data pipeline, models, engine, utils
 ├── perception_models/         # Meta Perception Encoder (own LICENSE)
 ├── weights/                   # drop lsam.pth here (see weights/README.md)

@@ -153,9 +153,23 @@ def _apply_gpu_preprocess_legacy_pe(
         _t0 = time.perf_counter()
 
     out_list: List[torch.Tensor] = []
+    _hw_dis = batch.get('raw_hw_dis', None)  # [B, 2] true (H, W) per sample
     for b in range(B):
+        ry_b, ru_b, rv_b = raw_y_d[b], raw_u_d[b], raw_v_d[b]
+        # When mixed-resolution samples are collated into one batch,
+        # _pad_and_stack zero-pads the raw planes to the batch max shape.
+        # Crop back to the true per-sample size so the
+        # rebuild is bit-identical to a batch_size=1 run (the zero padding
+        # must not join UV-upsample / resize / patch sampling).
+        if isinstance(_hw_dis, torch.Tensor) and _hw_dis.dim() == 2 and _hw_dis.shape[0] == B:
+            _h = int(_hw_dis[b, 0].item()); _w = int(_hw_dis[b, 1].item())
+            if 0 < _h <= ry_b.shape[-2] and 0 < _w <= ry_b.shape[-1] and \
+                    (_h != ry_b.shape[-2] or _w != ry_b.shape[-1]):
+                ry_b = ry_b[..., :_h, :_w]
+                ru_b = ru_b[..., :_h // 2, :_w // 2]
+                rv_b = rv_b[..., :_h // 2, :_w // 2]
         out_b = _gpu_build_resize_dis_legacy_pe(
-            raw_y_d[b], raw_u_d[b], raw_v_d[b],
+            ry_b, ru_b, rv_b,
             patch_h=int(ph), patch_w=int(pw),
             grid_size=grid_size,
             patches_per_frame=patches_per_frame,
@@ -180,9 +194,20 @@ def _apply_gpu_preprocess_legacy_pe(
         raw_u_r = raw_u_ref if raw_u_ref.device == device else raw_u_ref.to(device, non_blocking=True)
         raw_v_r = raw_v_ref if raw_v_ref.device == device else raw_v_ref.to(device, non_blocking=True)
         out_r_list: List[torch.Tensor] = []
+        _hw_ref = batch.get('raw_hw_ref', None)  # [B, 2] true (H, W) per sample
         for b in range(raw_y_r.shape[0]):
+            ry_b, ru_b, rv_b = raw_y_r[b], raw_u_r[b], raw_v_r[b]
+            # Crop the zero padding added by collate, see the dis branch.
+            if isinstance(_hw_ref, torch.Tensor) and _hw_ref.dim() == 2 and \
+                    _hw_ref.shape[0] == raw_y_r.shape[0]:
+                _h = int(_hw_ref[b, 0].item()); _w = int(_hw_ref[b, 1].item())
+                if 0 < _h <= ry_b.shape[-2] and 0 < _w <= ry_b.shape[-1] and \
+                        (_h != ry_b.shape[-2] or _w != ry_b.shape[-1]):
+                    ry_b = ry_b[..., :_h, :_w]
+                    ru_b = ru_b[..., :_h // 2, :_w // 2]
+                    rv_b = rv_b[..., :_h // 2, :_w // 2]
             out_b = _gpu_build_resize_dis_legacy_pe(
-                raw_y_r[b], raw_u_r[b], raw_v_r[b],
+                ry_b, ru_b, rv_b,
                 patch_h=int(ph), patch_w=int(pw),
                 grid_size=grid_size,
                 patches_per_frame=patches_per_frame,
@@ -259,11 +284,22 @@ def _apply_gpu_preprocess_legacy_pe_clip(
             _uv_code = 0
     _uv_mode_str = {0: 'bilinear', 1: 'bicubic', 2: 'nearest'}.get(_uv_code, 'bilinear')
 
-    def _build_group(ry, ru, rv):
+    def _build_group(ry, ru, rv, hw=None):
         outs = []
         for b in range(ry.shape[0]):
+            ry_b, ru_b, rv_b = ry[b], ru[b], rv[b]
+            # Crop the zero padding added by _pad_and_stack for
+            # mixed-resolution batches back to the true per-sample frame
+            # size (bit-parity with batch_size=1).
+            if isinstance(hw, torch.Tensor) and hw.dim() == 2 and hw.shape[0] == ry.shape[0]:
+                _h = int(hw[b, 0].item()); _w = int(hw[b, 1].item())
+                if 0 < _h <= ry_b.shape[-2] and 0 < _w <= ry_b.shape[-1] and \
+                        (_h != ry_b.shape[-2] or _w != ry_b.shape[-1]):
+                    ry_b = ry_b[..., :_h, :_w]
+                    ru_b = ru_b[..., :_h // 2, :_w // 2]
+                    rv_b = rv_b[..., :_h // 2, :_w // 2]
             outs.append(_gpu_build_resize_dis_legacy_pe(
-                ry[b], ru[b], rv[b],
+                ry_b, ru_b, rv_b,
                 patch_h=int(ph), patch_w=int(pw),
                 grid_size=7, patches_per_frame=int(P),
                 semantic_gms_mode='stack',
@@ -307,9 +343,11 @@ def _apply_gpu_preprocess_legacy_pe_clip(
         ev_start = ev_end = None
         _t0 = time.perf_counter()
 
-    spatial_clip['resize_dis'] = _build_group(raw_y_c, raw_u_c, raw_v_c)
+    spatial_clip['resize_dis'] = _build_group(
+        raw_y_c, raw_u_c, raw_v_c, hw=batch.get('raw_hw_dis', None))
     if _has_ref:
-        spatial_clip['resize_ref'] = _build_group(ry, ru, rv)
+        spatial_clip['resize_ref'] = _build_group(
+            ry, ru, rv, hw=batch.get('raw_hw_ref', None))
 
     if ev_start is not None:
         ev_end.record()

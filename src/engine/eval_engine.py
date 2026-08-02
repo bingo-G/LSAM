@@ -663,8 +663,12 @@ def main():
     # DDP
     if dist.is_initialized():
         local_rank = int(os.environ.get('LOCAL_RANK', 0))
+        # device_ids must be None for CPU modules (PyTorch raises ValueError
+        # otherwise); pass the local rank only when CUDA is available so that
+        # gloo-backed multi-process CPU inference also works.
+        _ddp_dev_ids = [local_rank] if torch.cuda.is_available() else None
         model = nn.parallel.DistributedDataParallel(
-            model, device_ids=[local_rank],
+            model, device_ids=_ddp_dev_ids,
             find_unused_parameters=cfg.get('find_unused_parameters', True),
         )
 
