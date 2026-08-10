@@ -458,6 +458,7 @@ def main():
     tta_pooling_arg = _pop_arg(_argv, '--tta_pooling')
     tta_hflip_arg = _pop_arg(_argv, '--tta_hflip')
     tta_num_clips_arg = _pop_arg(_argv, '--num_clips_test')
+    parallel_clips_arg = _pop_arg(_argv, '--parallel_clips')
 
     # Rescale mode override (eval-only CLI arg)
     eval_rescale_arg = _pop_arg(_argv, '--eval_rescale')
@@ -677,6 +678,19 @@ def main():
     enable_timing = bool(cfg.get('enable_timing', True))  # Default ON for the engine
     timing_warmup_batches = int(cfg.get('timing_warmup_batches', 2) or 0)
 
+    # Intra-video clip parallelism (eval-only). Default OFF.
+    # Accept CLI ``--parallel_clips 0/1`` or env ``HMF_VQA_PARALLEL_CLIPS=1``.
+    def _as_bool_flag(val, default=False):
+        if val is None:
+            return bool(default)
+        return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
+
+    parallel_clips = _as_bool_flag(parallel_clips_arg, default=False)
+    if parallel_clips_arg is None:
+        parallel_clips = _as_bool_flag(
+            os.environ.get('HMF_VQA_PARALLEL_CLIPS', None), default=False
+        )
+
     # ---- Resolve TTA settings ----
     tta_hflip = False
     tta_pooling = 'mean'
@@ -727,6 +741,7 @@ def main():
         eval_config_dump['_tta_pooling'] = tta_pooling
         eval_config_dump['_tta_hflip'] = tta_hflip
         eval_config_dump['_tta_pool_kwargs'] = tta_pool_kwargs
+        eval_config_dump['_parallel_clips'] = bool(parallel_clips)
         with open(config_dump_path, 'w') as f:
             json.dump(eval_config_dump, f, indent=2, default=str)
 
@@ -735,6 +750,7 @@ def main():
         log.info('Starting evaluation...')
         log.info(f'AMP: {use_amp}, dry_run: {dry_run}, timing: {enable_timing}')
         log.info(f'TTA: pooling={tta_pooling}, hflip={tta_hflip}, pool_kwargs={tta_pool_kwargs}')
+        log.info(f'parallel_clips: {bool(parallel_clips)}')
         log.info(f'Test datasets: {list(test_loaders.keys())}')
         log.info('=' * 60)
 
@@ -753,6 +769,7 @@ def main():
                 tta_pooling=tta_pooling,
                 tta_pool_kwargs=tta_pool_kwargs,
                 timing_warmup_batches=timing_warmup_batches,
+                parallel_clips=parallel_clips,
             )
             # Extract timing_stats from the 'all' phase metrics (set by evaluate())
             _cvqm_all_metrics = results.get('all', {})
@@ -838,6 +855,7 @@ def main():
                 tta_pooling=tta_pooling,
                 tta_pool_kwargs=tta_pool_kwargs,
                 timing_warmup_batches=timing_warmup_batches,
+                parallel_clips=parallel_clips,
             )
             # Extract timing_stats
             _timing_stats = metrics.pop('timing_stats', None)
@@ -869,6 +887,7 @@ def main():
             tta_pooling=tta_pooling,
             tta_pool_kwargs=tta_pool_kwargs,
             timing_warmup_batches=timing_warmup_batches,
+            parallel_clips=parallel_clips,
         )
         _timing_stats = metrics.pop('timing_stats', None)
         if _timing_stats:

@@ -127,7 +127,8 @@ bash scripts/run_batch.sh weights/lsam.pth pairs.csv outputs/scores.csv
 
 All input modes (single pair / dir-pair / manifest) support the following
 run styles, and they all produce **identical scores** — batching, worker
-counts, thread counts and multi-process runs do not change the predictions.
+counts, thread counts, multi-process runs and intra-video clip parallelism
+do not change the predictions.
 
 **GPU (default).** A single GPU with parallel DataLoader workers is the
 recommended setup; workers overlap YUV reading/decoding with model forward:
@@ -144,6 +145,39 @@ sharded across ranks and rank 0 writes the merged CSV:
 torchrun --nproc_per_node=4 infer.py --manifest pairs.csv \
     --eval_ckpt weights/lsam.pth --output outputs/scores.csv
 ```
+
+**Intra-video multi-clip parallelism (optional).** By default each video’s
+`num_clips_test` clips (5 in `configs/lsam.yaml`) are scored **serially**
+on GPU to keep peak memory low. Pass `--parallel_clips` to fold those clips
+into the batch dimension and run **one** model forward per video instead.
+Scores match the serial path; GPU preprocess still rebuilds each clip
+identically before the batched forward.
+
+The clip count is **configurable** — override via `--num_clips_test N` or
+edit `num_clips_test` in the YAML. Use fewer clips for short videos (or
+faster / cheaper runs); use more clips on longer videos to sample denser
+temporal coverage and capture quality at a finer time granularity. Both the
+serial and `--parallel_clips` paths honor the same `N`; with parallelism
+enabled, peak VRAM scales roughly with `N`.
+
+```bash
+# e.g. denser sampling on a long video (8 clips) + clip-parallel forward
+python infer.py --manifest pairs.csv --eval_ckpt weights/lsam.pth \
+    --output outputs/scores.csv --num_clips_test 8 --parallel_clips
+
+# enable (also: HMF_VQA_PARALLEL_CLIPS=1)
+python infer.py --manifest pairs.csv --eval_ckpt weights/lsam.pth \
+    --output outputs/scores.csv --parallel_clips
+
+# force serial (default)
+python infer.py --manifest pairs.csv --eval_ckpt weights/lsam.pth \
+    --output outputs/scores.csv --no_parallel_clips
+```
+
+On 1080p FR with 5 clips, nvidia-smi process peak is roughly **~2.4 GB
+(serial)** vs **~7.0 GB (`--parallel_clips`)**. Prefer serial when VRAM is
+tight or `num_clips_test` is large (8/16). Ignored when the model uses
+`cross_clip_temporal` (that path already consumes all clips jointly).
 
 **CPU.** Pass `--cpu` to run without CUDA. Compute parallelism comes from
 intra-op threading — set the thread count explicitly (32 is a good default;
@@ -167,10 +201,11 @@ Ready-to-edit wrappers for all four styles live in `scripts/`
 (`run_gpu_single_video.sh`, `run_gpu_multi_video.sh`,
 `run_cpu_single_video.sh`, `run_cpu_multi_video.sh`).
 
-**Memory footprint.** Scoring a 1080p pair needs roughly 2.5 GB of GPU
-memory (per GPU process) and a few GB of host RAM; host RAM grows with
-`--num_workers` (each worker prefetches decoded frames). CPU-only runs use
-roughly 3 GB of host RAM per process.
+**Memory footprint.** Scoring a 1080p pair needs roughly **2.5 GB** of GPU
+memory in the default serial-clip path (per GPU process), or roughly
+**7 GB** with `--parallel_clips` (5 clips). Host RAM is a few GB and grows
+with `--num_workers` (each worker prefetches decoded frames). CPU-only runs
+use roughly 3 GB of host RAM per process.
 
 ---
 

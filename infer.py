@@ -494,6 +494,14 @@ def _build_parser() -> argparse.ArgumentParser:
                    help='(with --timing) Batches to exclude from timing averages. '
                         'Defaults to timing_repeats-1 repeats worth of the input '
                         '(so exactly one clean warmup pass is discarded).')
+    p.add_argument('--parallel_clips', action='store_true', default=False,
+                   help='Enable intra-video multi-clip parallelism: fold the K '
+                        'temporal clips into the batch dim and run one model '
+                        'forward. Default off (serial per-clip loop). '
+                        'Also settable via HMF_VQA_PARALLEL_CLIPS=1.')
+    p.add_argument('--no_parallel_clips', action='store_true', default=False,
+                   help='Force-disable intra-video clip parallelism '
+                        '(overrides --parallel_clips / env).')
     return p
 
 
@@ -588,6 +596,10 @@ def main() -> int:
         forwarded += ['--num_clips_test', str(args.num_clips_test)]
     if args.tta_scheme:
         forwarded += ['--tta_scheme', args.tta_scheme]
+    if args.no_parallel_clips:
+        forwarded += ['--parallel_clips', '0']
+    elif args.parallel_clips:
+        forwarded += ['--parallel_clips', '1']
     forwarded += extra_argv
 
     sys.argv = forwarded

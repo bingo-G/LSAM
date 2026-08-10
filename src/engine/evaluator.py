@@ -1861,6 +1861,139 @@ def _select_clip_tensor(name: str, tensor: torch.Tensor, clip_idx: int) -> torch
     return tensor
 
 
+def _fold_clips_into_batch(tensor: torch.Tensor, num_clips: int) -> torch.Tensor:
+    """Fold ``[B, K, ...]`` into ``[B*K, ...]`` (requires ``K == num_clips``)."""
+    if tensor.dim() < 2 or int(tensor.shape[1]) != int(num_clips):
+        raise ValueError(
+            f"Cannot fold clip dim: shape={tuple(tensor.shape)} num_clips={num_clips}"
+        )
+    bsz = int(tensor.shape[0])
+    return tensor.reshape(bsz * int(num_clips), *tensor.shape[2:])
+
+
+def _repeat_interleave_clips(tensor: torch.Tensor, num_clips: int) -> torch.Tensor:
+    """Expand a per-video tensor ``[B, ...]`` to ``[B*K, ...]`` without a clip axis."""
+    if num_clips <= 1:
+        return tensor
+    return tensor.repeat_interleave(int(num_clips), dim=0)
+
+
+def _fold_yuv_for_parallel_clips(
+    yuv: Optional[torch.Tensor],
+    num_clips: int,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Move and fold multi-clip YUV ``[B, K, ...]`` into ``[B*K, ...]``."""
+    if yuv is None or not isinstance(yuv, torch.Tensor):
+        return None
+    if yuv.dim() >= 2 and int(yuv.shape[1]) == int(num_clips):
+        folded = _fold_clips_into_batch(yuv, num_clips)
+    else:
+        folded = _repeat_interleave_clips(yuv, num_clips)
+    if folded.device != device:
+        folded = folded.to(device, non_blocking=True)
+    return folded
+
+
+def _fold_spatial_for_parallel_clips(
+    spatial: Dict[str, Any],
+    num_clips: int,
+) -> Dict[str, Any]:
+    """Fold / expand spatial tensors so the model sees batch size ``B*K``.
+
+    Only known multi-clip keys (``_CLIP_DIM_KEYS_*``) are folded on dim-1 when
+    that axis equals ``num_clips``. Other tensors are treated as per-video and
+    ``repeat_interleave``'d so they align with the folded batch.
+    """
+    out: Dict[str, Any] = {}
+    for k, v in spatial.items():
+        if not isinstance(v, torch.Tensor):
+            out[k] = v
+            continue
+        has_clip = (
+            (k in _CLIP_DIM_KEYS_7D and v.dim() == 7 and int(v.shape[1]) == int(num_clips))
+            or (k in _CLIP_DIM_KEYS_6D and v.dim() == 6 and int(v.shape[1]) == int(num_clips))
+        )
+        out[k] = (
+            _fold_clips_into_batch(v, num_clips) if has_clip
+            else _repeat_interleave_clips(v, num_clips)
+        )
+    return out
+
+
+def _fold_meta_for_parallel_clips(meta: Dict[str, Any], num_clips: int) -> Dict[str, Any]:
+    """Repeat per-video meta (height/width/...) across the folded clip batch."""
+    out: Dict[str, Any] = {}
+    for k, v in meta.items():
+        if isinstance(v, torch.Tensor) and v.dim() >= 1:
+            out[k] = _repeat_interleave_clips(v, num_clips)
+        else:
+            out[k] = v
+    return out
+
+
+def _build_parallel_clip_spatial(
+    batch: Dict[str, Any],
+    spatial_cpu: Dict[str, Any],
+    num_clips: int,
+    device: torch.device,
+    has_cuda: bool,
+) -> Tuple[Dict[str, Any], float, bool]:
+    """Build folded spatial inputs for intra-video clip-parallel inference.
+
+    GPU preprocess (when enabled) reuses the same per-clip rebuild helper as the
+    serial path so ``resize_dis`` / ``resize_ref`` stay numerically identical;
+    only the subsequent ``model(...)`` call is batched across clips.
+
+    Returns:
+        spatial_flat: dict of device tensors with batch ``B*K``
+        gpu_prep_time: summed GPU rebuild seconds (0 when unused)
+        gpu_prep_applied: whether at least one clip ran the GPU rebuild
+    """
+    gpu_prep_time = 0.0
+    gpu_prep_applied = False
+    per_clip_spatial: List[Dict[str, Any]] = []
+
+    for clip_idx in range(num_clips):
+        spatial_clip: Dict[str, Any] = {}
+        for k, v in spatial_cpu.items():
+            sliced = _select_clip_tensor(k, v, clip_idx)
+            spatial_clip[k] = (
+                sliced.to(device, non_blocking=True)
+                if isinstance(sliced, torch.Tensor) else sliced
+            )
+        clip_gpu_prep = _apply_gpu_preprocess_legacy_pe_clip(
+            batch, spatial_clip, clip_idx, device, has_cuda=has_cuda,
+        )
+        if clip_gpu_prep is not None:
+            gpu_prep_time += float(clip_gpu_prep)
+            gpu_prep_applied = True
+        per_clip_spatial.append(spatial_clip)
+
+    # Stack clip axis then fold into batch: [B, K, ...] -> [B*K, ...]
+    keys = set()
+    for sc in per_clip_spatial:
+        keys.update(sc.keys())
+    spatial_stacked: Dict[str, Any] = {}
+    for k in keys:
+        vals = [sc[k] for sc in per_clip_spatial if k in sc]
+        if not vals:
+            continue
+        if all(isinstance(v, torch.Tensor) for v in vals):
+            # [K, B, ...] -> [B, K, ...]
+            stacked = torch.stack(vals, dim=0).transpose(0, 1).contiguous()
+            spatial_stacked[k] = stacked
+        else:
+            # Non-tensor spatial entries are clip-invariant; keep first.
+            spatial_stacked[k] = vals[0]
+
+    return (
+        _fold_spatial_for_parallel_clips(spatial_stacked, num_clips),
+        gpu_prep_time,
+        gpu_prep_applied,
+    )
+
+
 def _filter_valid_batch(batch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Drop invalid/dummy samples from an eval batch."""
     v = batch.get('data_valid', None)
@@ -2014,6 +2147,7 @@ def evaluate(
     tta_pool_kwargs: Optional[Dict] = None,
     return_clip_scores: bool = False,
     timing_warmup_batches: int = 0,
+    parallel_clips: bool = False,
 ) -> Tuple[Dict[str, float], List[Dict]]:
     """
     Standard evaluation: single pass over dataloader.
@@ -2034,6 +2168,11 @@ def evaluate(
             cause the first few batches to be artificially slow).  Default 0.
             Note: inference is still performed on these batches so the output
             predictions remain complete — only their timing numbers are dropped.
+        parallel_clips: If True, fold the K temporal clips of each video into the
+            batch dimension and run a single ``model(...)`` forward for all clips
+            (intra-video clip parallelism). Default False keeps the memory-efficient
+            serial per-clip loop. Ignored when ``cross_clip_temporal`` is enabled
+            (that path already consumes all clips jointly).
 
     Returns:
         (metrics_dict, per_video_results_list)
@@ -2047,6 +2186,8 @@ def evaluate(
     _pool_fn = get_tta_pooling_fn(tta_pooling)
     if tta_pooling != 'mean' and is_main_process():
         logger.info(f'TTA pooling: {tta_pooling} (kwargs={_pool_kwargs})')
+    if parallel_clips and is_main_process():
+        logger.info('Intra-video parallel_clips=ON (fold K clips into batch for one forward)')
 
     all_preds = []
     all_targets = []
@@ -2092,6 +2233,11 @@ def evaluate(
     if hasattr(_core, 'semantic_branch') and _core.semantic_branch is not None:
         _has_cross_clip_temporal = (
             getattr(_core.semantic_branch, 'cross_clip_temporal_module', None) is not None
+        )
+    if parallel_clips and _has_cross_clip_temporal and is_main_process():
+        logger.warning(
+            'parallel_clips requested but model uses cross_clip_temporal; '
+            'keeping the joint cross-clip path (clips already consumed together).'
         )
 
     num_batches = len(dataloader)
@@ -2286,6 +2432,77 @@ def evaluate(
                 _pred_cpu = pred.detach().cpu()
                 for b_i in range(_pred_cpu.shape[0]):
                     all_clip_scores.append([_pred_cpu[b_i].item()])
+
+        elif num_clips > 1 and parallel_clips:
+            # ---------------------------------------------------------------
+            # INTRA-VIDEO PARALLEL multi-clip inference:
+            # Fold K clips into the batch dim and run ONE model forward.
+            # GPU preprocess still reuses the per-clip rebuild helper so
+            # resize_dis matches the serial path; only the backbone/head
+            # forward is batched. Scores are reshaped back to [B, K] and
+            # pooled with the same TTA function as the serial path.
+            # ---------------------------------------------------------------
+            _pph = batch.get('gpu_prep_placeholder', None)
+            _mc_needs_rebuild = False
+            if isinstance(_pph, torch.Tensor):
+                _mc_needs_rebuild = bool(_pph.numel()) and bool(_pph.reshape(-1)[0].item() != 0)
+            elif _pph:
+                _mc_needs_rebuild = True
+
+            spatial_flat, _par_gpu_prep, _mc_gpu_applied = _build_parallel_clip_spatial(
+                batch, _spatial_cpu, num_clips, device, has_cuda=has_cuda,
+            )
+            batch_gpu_prep_time += float(_par_gpu_prep)
+            if _mc_gpu_applied:
+                _gpu_prep_applied_batches += 1
+            elif _mc_needs_rebuild:
+                raise RuntimeError(
+                    "[gpu_preprocess] parallel_clips multi-clip (K={}) zero placeholder "
+                    "was emitted (HMF_VQA_GPU_PREPROCESS=2) but the GPU rebuild did NOT "
+                    "run — resize_dis is still all-zeros. Aborting instead of scoring "
+                    "zeros. Check raw YUV planes / layout.".format(num_clips)
+                )
+
+            dis_flat = _fold_yuv_for_parallel_clips(dis_yuv, num_clips, device)
+            ref_flat = _fold_yuv_for_parallel_clips(ref_yuv, num_clips, device)
+            meta_flat = _fold_meta_for_parallel_clips(meta, num_clips)
+            if isinstance(dis_yuv, torch.Tensor):
+                bsz = int(dis_yuv.shape[0])
+            elif isinstance(ref_yuv, torch.Tensor):
+                bsz = int(ref_yuv.shape[0])
+            else:
+                _first_sp = next(
+                    (v for v in _spatial_cpu.values() if isinstance(v, torch.Tensor)),
+                    None,
+                )
+                if _first_sp is None:
+                    raise RuntimeError("parallel_clips: cannot infer batch size")
+                bsz = int(_first_sp.shape[0])
+
+            def _do_parallel_clips():
+                with autocast(enabled=use_amp):
+                    _outputs = model(
+                        dis_flat, ref_flat, spatial_flat, meta_flat,
+                        use_only_vif_branch=use_only_vif_branch,
+                    )
+                return _outputs
+
+            outputs = _timed_forward_run(_do_parallel_clips)
+            score_flat = outputs['score']  # [B*K]
+            if score_flat.dim() == 0:
+                score_flat = score_flat.unsqueeze(0)
+            if int(score_flat.shape[0]) != int(bsz * num_clips):
+                raise RuntimeError(
+                    f"parallel_clips score shape mismatch: got {tuple(score_flat.shape)}, "
+                    f"expected batch={bsz * num_clips} (B={bsz}, K={num_clips})"
+                )
+            pred_stack = score_flat.detach().view(bsz, num_clips)  # [B, K]
+            pred = _pool_fn(pred_stack, **_pool_kwargs)
+            if return_clip_scores:
+                _cs_cpu = pred_stack.cpu()
+                for b_i in range(_cs_cpu.shape[0]):
+                    all_clip_scores.append(_cs_cpu[b_i].tolist())
+            del dis_flat, ref_flat, spatial_flat, meta_flat, outputs, score_flat, pred_stack
 
         elif num_clips > 1:
             # ---------------------------------------------------------------
@@ -2727,6 +2944,7 @@ def evaluate_cvqm_by_phase(
     tta_pool_kwargs: Optional[Dict] = None,
     return_clip_scores: bool = False,
     timing_warmup_batches: int = 0,
+    parallel_clips: bool = False,
 ) -> Tuple[Dict[str, Dict[str, float]], List[Dict]]:
     """
     CVQM phase-based evaluation: evaluates the full CVQM test set,
@@ -2751,6 +2969,7 @@ def evaluate_cvqm_by_phase(
         tta_pool_kwargs=tta_pool_kwargs,
         return_clip_scores=return_clip_scores,
         timing_warmup_batches=timing_warmup_batches,
+        parallel_clips=parallel_clips,
     )
 
     # ── Per-phase 5PL fitting (Phase1 5PL alone + Phase2 5PL alone) ──
