@@ -35,7 +35,8 @@ weights/*
 .DS_Store
 
 # Local experiments & reports (not part of the release)
+_local_backup/
 eval_experiments/
-parallelization_report.html
-parallelization_status_report.html
+eval.py
+*.html
 nohup.out

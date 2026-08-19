@@ -2491,6 +2491,308 @@ class VQADataset(Dataset):
                     cnt,
                 )
 
+    def plan_full_video_clips(self, sample: SampleMeta) -> Tuple[List[List[int]], Optional[List[List[int]]], dict]:
+        """Compute full_video tile index lists without decoding any frames.
+
+        Returns:
+            dis_clips: List[K] of T frame indices on the distorted timeline
+            ref_clips: List[K] of T indices (or None for NR)
+            meta: dict with total_dis/total_ref/align_mode/specs
+        """
+        dis_w, dis_h, dis_bd, dis_pf = self._dis_spec(sample)
+        ref_w, ref_h, ref_bd, ref_pf = self._ref_spec(sample)
+        total_dis = self.reader.get_frame_count(sample.dis_path, dis_w, dis_h, dis_bd)
+        if total_dis == 0:
+            total_dis = self.frame_sampler.num_frames
+        align_mode = 'normalized'
+        total_ref = 0
+        if self.is_fr and sample.ref_path:
+            total_ref = self.reader.get_frame_count(sample.ref_path, ref_w, ref_h, ref_bd)
+            if total_ref == 0:
+                total_ref = total_dis
+            align_mode = self._resolve_fr_align_mode(sample, total_ref, total_dis)
+            ref_clips, dis_clips = self.frame_sampler.sample_aligned(
+                total_ref, total_dis, align_mode=align_mode,
+            )
+        else:
+            dis_clips = self.frame_sampler.sample(total_dis)
+            ref_clips = None
+        return dis_clips, ref_clips, {
+            'total_dis': int(total_dis),
+            'total_ref': int(total_ref),
+            'align_mode': align_mode,
+            'dis_w': dis_w, 'dis_h': dis_h, 'dis_bd': dis_bd, 'dis_pf': dis_pf,
+            'ref_w': ref_w, 'ref_h': ref_h, 'ref_bd': ref_bd, 'ref_pf': ref_pf,
+        }
+
+    def plan_per_frame_clips(self, sample: SampleMeta) -> Tuple[List[List[int]], Optional[List[List[int]]], dict]:
+        """Compute center-window per-frame index lists without decoding.
+
+        Same return shape as ``plan_full_video_clips``, plus
+        ``meta['frame_indices']``: the target frame each clip score is
+        attributed to (length K, matches ``dis_clips``).
+        """
+        dis_w, dis_h, dis_bd, dis_pf = self._dis_spec(sample)
+        ref_w, ref_h, ref_bd, ref_pf = self._ref_spec(sample)
+        total_dis = self.reader.get_frame_count(sample.dis_path, dis_w, dis_h, dis_bd)
+        if total_dis == 0:
+            total_dis = self.frame_sampler.num_frames
+        align_mode = 'normalized'
+        total_ref = 0
+        if self.is_fr and sample.ref_path:
+            total_ref = self.reader.get_frame_count(sample.ref_path, ref_w, ref_h, ref_bd)
+            if total_ref == 0:
+                total_ref = total_dis
+            align_mode = self._resolve_fr_align_mode(sample, total_ref, total_dis)
+            # Ensure sampler is in per_frame mode for center windows + last indices.
+            prev = self.frame_sampler.strategy
+            self.frame_sampler.strategy = 'per_frame'
+            try:
+                ref_clips, dis_clips = self.frame_sampler.sample_aligned(
+                    total_ref, total_dis, align_mode=align_mode,
+                )
+                frame_indices = list(getattr(self.frame_sampler, '_last_frame_indices', []))
+            finally:
+                self.frame_sampler.strategy = prev
+        else:
+            prev = self.frame_sampler.strategy
+            self.frame_sampler.strategy = 'per_frame'
+            try:
+                dis_clips, frame_indices = self.frame_sampler.plan_center_windows(total_dis)
+            finally:
+                self.frame_sampler.strategy = prev
+            ref_clips = None
+        if not frame_indices or len(frame_indices) != len(dis_clips):
+            frame_indices = list(range(len(dis_clips)))
+        return dis_clips, ref_clips, {
+            'total_dis': int(total_dis),
+            'total_ref': int(total_ref),
+            'align_mode': align_mode,
+            'frame_indices': [int(x) for x in frame_indices],
+            'dis_w': dis_w, 'dis_h': dis_h, 'dis_bd': dis_bd, 'dis_pf': dis_pf,
+            'ref_w': ref_w, 'ref_h': ref_h, 'ref_bd': ref_bd, 'ref_pf': ref_pf,
+        }
+
+    def load_single_clip(
+        self,
+        sample: SampleMeta,
+        dis_indices: List[int],
+        ref_indices: Optional[List[int]] = None,
+        plan_meta: Optional[dict] = None,
+    ) -> dict:
+        """Decode + preprocess exactly one clip (lazy full_video building block).
+
+        Only the requested frame indices are read from disk (raw YUV seeks to
+        those frames). Returns a single-clip sample dict compatible with
+        ``collate_fn`` / the single-clip evaluator path.
+        """
+        if plan_meta is None:
+            dis_w, dis_h, dis_bd, dis_pf = self._dis_spec(sample)
+            ref_w, ref_h, ref_bd, ref_pf = self._ref_spec(sample)
+            total_dis = self.reader.get_frame_count(sample.dis_path, dis_w, dis_h, dis_bd) or self.frame_sampler.num_frames
+            total_ref = 0
+            align_mode = 'normalized'
+            if self.is_fr and sample.ref_path:
+                total_ref = self.reader.get_frame_count(sample.ref_path, ref_w, ref_h, ref_bd) or total_dis
+                align_mode = self._resolve_fr_align_mode(sample, total_ref, total_dis)
+        else:
+            dis_w = plan_meta['dis_w']; dis_h = plan_meta['dis_h']
+            dis_bd = plan_meta['dis_bd']; dis_pf = plan_meta['dis_pf']
+            ref_w = plan_meta['ref_w']; ref_h = plan_meta['ref_h']
+            ref_bd = plan_meta['ref_bd']; ref_pf = plan_meta['ref_pf']
+            total_dis = plan_meta['total_dis']
+            total_ref = plan_meta['total_ref']
+            align_mode = plan_meta['align_mode']
+
+        dis_raw_half = None
+        if self.gpu_preprocess_mode > 0:
+            dis_clip, dis_raw_half = self._gpu_prep_read_frames_capture(
+                sample.dis_path, dis_indices, dis_w, dis_h, dis_bd, dis_pf,
+            )
+        else:
+            dis_clip = self.reader.read_frames(
+                sample.dis_path, dis_indices, dis_w, dis_h, dis_bd, dis_pf,
+            )
+
+        ref_clips_tensor: List[torch.Tensor] = []
+        ref_raw_half = None
+        if self.is_fr and sample.ref_path and ref_indices is not None:
+            if self.gpu_preprocess_mode > 0:
+                ref_clip, ref_raw_half = self._gpu_prep_read_frames_capture(
+                    sample.ref_path, ref_indices, ref_w, ref_h, ref_bd, ref_pf,
+                )
+            else:
+                ref_clip = self.reader.read_frames(
+                    sample.ref_path, ref_indices, ref_w, ref_h, ref_bd, ref_pf,
+                )
+            ref_clips_tensor.append(ref_clip)
+
+        result = self._finalize_loaded_clips(
+            sample,
+            [dis_clip],
+            ref_clips_tensor,
+            dis_w,
+            dis_h,
+            clip_count=1,
+            use_vif_dense=False,
+            total_ref=total_ref if self.is_fr and sample.ref_path else 0,
+            total_dis=total_dis,
+            align_mode=align_mode,
+            dis_bd=dis_bd,
+            dis_pf=dis_pf,
+            ref_bd=ref_bd,
+            ref_pf=ref_pf,
+        )
+        if self.gpu_preprocess_mode > 0 and dis_raw_half is not None:
+            result['raw_y_dis'] = dis_raw_half[0]
+            result['raw_u_half_dis'] = dis_raw_half[1]
+            result['raw_v_half_dis'] = dis_raw_half[2]
+            result['raw_hw_dis'] = torch.tensor(
+                [int(dis_raw_half[0].shape[-2]), int(dis_raw_half[0].shape[-1])],
+                dtype=torch.int64,
+            )
+            _uv_mode = getattr(self.reader, 'uv_upsample', 'bilinear')
+            _code = {'bilinear': 0, 'bicubic': 1, 'nearest': 2}.get(str(_uv_mode).lower(), 0)
+            result['uv_upsample_code'] = torch.tensor(int(_code), dtype=torch.int64)
+        if self.gpu_preprocess_mode > 0 and ref_raw_half is not None:
+            result['raw_y_ref'] = ref_raw_half[0]
+            result['raw_u_half_ref'] = ref_raw_half[1]
+            result['raw_v_half_ref'] = ref_raw_half[2]
+            result['raw_hw_ref'] = torch.tensor(
+                [int(ref_raw_half[0].shape[-2]), int(ref_raw_half[0].shape[-1])],
+                dtype=torch.int64,
+            )
+        return result
+
+    def load_clip_batch(
+        self,
+        sample: SampleMeta,
+        dis_clips: List[List[int]],
+        ref_clips: Optional[List[Optional[List[int]]]] = None,
+        plan_meta: Optional[dict] = None,
+    ) -> List[dict]:
+        """Decode a batch of clips with **shared frame IO**.
+
+        Unique distorted (and ref) frame indices across the batch are read
+        once, then each clip is assembled by temporal indexing.  Critical for
+        per-frame center windows where consecutive clips share T-1 frames.
+        Falls back to ``load_single_clip`` when the batch is empty/trivial.
+        """
+        if not dis_clips:
+            return []
+        if len(dis_clips) == 1:
+            ref0 = None
+            if ref_clips is not None and len(ref_clips) > 0:
+                ref0 = ref_clips[0]
+            return [self.load_single_clip(sample, dis_clips[0], ref0, plan_meta=plan_meta)]
+
+        if plan_meta is None:
+            dis_w, dis_h, dis_bd, dis_pf = self._dis_spec(sample)
+            ref_w, ref_h, ref_bd, ref_pf = self._ref_spec(sample)
+            total_dis = self.reader.get_frame_count(sample.dis_path, dis_w, dis_h, dis_bd) or self.frame_sampler.num_frames
+            total_ref = 0
+            align_mode = 'normalized'
+            if self.is_fr and sample.ref_path:
+                total_ref = self.reader.get_frame_count(sample.ref_path, ref_w, ref_h, ref_bd) or total_dis
+                align_mode = self._resolve_fr_align_mode(sample, total_ref, total_dis)
+        else:
+            dis_w = plan_meta['dis_w']; dis_h = plan_meta['dis_h']
+            dis_bd = plan_meta['dis_bd']; dis_pf = plan_meta['dis_pf']
+            ref_w = plan_meta['ref_w']; ref_h = plan_meta['ref_h']
+            ref_bd = plan_meta['ref_bd']; ref_pf = plan_meta['ref_pf']
+            total_dis = plan_meta['total_dis']
+            total_ref = plan_meta['total_ref']
+            align_mode = plan_meta['align_mode']
+
+        # ---- union unique frame indices (stable sorted for sequential seeks) ----
+        all_dis = sorted({int(i) for clip in dis_clips for i in clip})
+        dis_pos = {fi: j for j, fi in enumerate(all_dis)}
+
+        dis_raw_half = None
+        if self.gpu_preprocess_mode > 0:
+            dis_all, dis_raw_half = self._gpu_prep_read_frames_capture(
+                sample.dis_path, all_dis, dis_w, dis_h, dis_bd, dis_pf,
+            )
+        else:
+            dis_all = self.reader.read_frames(
+                sample.dis_path, all_dis, dis_w, dis_h, dis_bd, dis_pf,
+            )
+
+        ref_all = None
+        ref_raw_half = None
+        ref_pos: Dict[int, int] = {}
+        need_ref = bool(self.is_fr and sample.ref_path and ref_clips is not None)
+        if need_ref:
+            all_ref = sorted({
+                int(i)
+                for clip in ref_clips
+                if clip is not None
+                for i in clip
+            })
+            if all_ref:
+                ref_pos = {fi: j for j, fi in enumerate(all_ref)}
+                if self.gpu_preprocess_mode > 0:
+                    ref_all, ref_raw_half = self._gpu_prep_read_frames_capture(
+                        sample.ref_path, all_ref, ref_w, ref_h, ref_bd, ref_pf,
+                    )
+                else:
+                    ref_all = self.reader.read_frames(
+                        sample.ref_path, all_ref, ref_w, ref_h, ref_bd, ref_pf,
+                    )
+
+        results: List[dict] = []
+        for ci, d_idx in enumerate(dis_clips):
+            local_d = [dis_pos[int(i)] for i in d_idx]
+            dis_clip = dis_all[:, local_d, :, :].contiguous()
+            ref_list: List[torch.Tensor] = []
+            r_local = None
+            if need_ref and ref_all is not None and ref_clips is not None:
+                r_idx = ref_clips[ci] if ci < len(ref_clips) else None
+                if r_idx is not None:
+                    r_local = [ref_pos[int(i)] for i in r_idx]
+                    ref_list.append(ref_all[:, r_local, :, :].contiguous())
+
+            result = self._finalize_loaded_clips(
+                sample,
+                [dis_clip],
+                ref_list,
+                dis_w,
+                dis_h,
+                clip_count=1,
+                use_vif_dense=False,
+                total_ref=total_ref if self.is_fr and sample.ref_path else 0,
+                total_dis=total_dis,
+                align_mode=align_mode,
+                dis_bd=dis_bd,
+                dis_pf=dis_pf,
+                ref_bd=ref_bd,
+                ref_pf=ref_pf,
+            )
+            if self.gpu_preprocess_mode > 0 and dis_raw_half is not None:
+                result['raw_y_dis'] = dis_raw_half[0][local_d].contiguous()
+                result['raw_u_half_dis'] = dis_raw_half[1][local_d].contiguous()
+                result['raw_v_half_dis'] = dis_raw_half[2][local_d].contiguous()
+                result['raw_hw_dis'] = torch.tensor(
+                    [int(dis_raw_half[0].shape[-2]), int(dis_raw_half[0].shape[-1])],
+                    dtype=torch.int64,
+                )
+                _uv_mode = getattr(self.reader, 'uv_upsample', 'bilinear')
+                _code = {'bilinear': 0, 'bicubic': 1, 'nearest': 2}.get(str(_uv_mode).lower(), 0)
+                result['uv_upsample_code'] = torch.tensor(int(_code), dtype=torch.int64)
+            if self.gpu_preprocess_mode > 0 and ref_raw_half is not None and r_local is not None:
+                result['raw_y_ref'] = ref_raw_half[0][r_local].contiguous()
+                result['raw_u_half_ref'] = ref_raw_half[1][r_local].contiguous()
+                result['raw_v_half_ref'] = ref_raw_half[2][r_local].contiguous()
+                result['raw_hw_ref'] = torch.tensor(
+                    [int(ref_raw_half[0].shape[-2]), int(ref_raw_half[0].shape[-1])],
+                    dtype=torch.int64,
+                )
+            results.append(result)
+
+        # Drop the shared buffers so peak host RAM tracks one chunk.
+        del dis_all, dis_raw_half, ref_all, ref_raw_half
+        return results
+
     def __getitem__(self, index: int) -> dict:
         sample = self.samples[index]
         self._fetch_count += 1
@@ -4488,11 +4790,26 @@ def build_datasets(cfg: dict) -> Tuple[Optional[Dataset], Dict[str, Dataset], Di
     test_frame_sampler = FrameSampler(
         num_frames=num_frames,
         num_clips=cfg.get('num_clips_test', 4),
-        strategy=temporal_sampler,
+        strategy=(
+            'per_frame' if cfg.get('per_frame')
+            else ('full_video' if cfg.get('full_video') else temporal_sampler)
+        ),
         is_train=False,
         sampling_rate=sampling_rate,
         legacy_pe_window_sampling=legacy_temporal_window_sampling,
+        frame_stride=int(cfg.get('frame_stride', 1) or 1),
     )
+    if cfg.get('full_video'):
+        logger.info(
+            "full_video Mode B enabled for test sampler "
+            "(ignores num_clips_test; K=ceil(N/T) with tail overlap)"
+        )
+    if cfg.get('per_frame'):
+        logger.info(
+            "per_frame Mode C enabled for test sampler "
+            "(center-window T=%d, frame_stride=%d; ignores num_clips_test)",
+            num_frames, int(cfg.get('frame_stride', 1) or 1),
+        )
 
     # ---- Spatial samplers ----
     gms_sampler_train = None

@@ -46,6 +46,7 @@ class FrameSampler:
         is_train: bool = True,
         sampling_rate: int = 1,
         legacy_pe_window_sampling: bool = False,
+        frame_stride: int = 1,
     ):
         self.num_frames = num_frames
         self.num_clips = num_clips
@@ -54,8 +55,12 @@ class FrameSampler:
         self.sampling_rate = max(1, int(sampling_rate))
         # When enabled, legacy_pe follows old PE _get_video_indices window+linspace behavior.
         self.legacy_pe_window_sampling = bool(legacy_pe_window_sampling)
+        # Per-frame center-window mode: score every ``frame_stride``-th frame.
+        self.frame_stride = max(1, int(frame_stride))
         self._pad_count = 0
         self._total_count = 0
+        # Last plan_center_windows() target frame indices (also filled by sample()).
+        self._last_frame_indices: List[int] = []
 
     @property
     def pad_ratio(self) -> float:
@@ -99,6 +104,10 @@ class FrameSampler:
             clips = [self._mixed_sampler(total_frames) for _ in range(self.num_clips)]
         elif self.strategy == 'multi_clip_4x8':
             clips = self._multi_clip_4x8(total_frames)
+        elif self.strategy == 'full_video':
+            clips = self._full_video_tile(total_frames)
+        elif self.strategy == 'per_frame':
+            clips, self._last_frame_indices = self.plan_center_windows(total_frames)
         else:
             raise ValueError(f"Unknown sampling strategy: {self.strategy}")
 
@@ -119,12 +128,35 @@ class FrameSampler:
         Returns:
             (ref_clips, dis_clips): each is List of K clips of T indices.
         """
-        ref_clips = self.sample(total_ref)
-        dis_clips = []
         mode = str(align_mode).lower().strip()
         if mode not in ('normalized', 'index'):
             raise ValueError(f"Unknown FR align mode: {align_mode}")
 
+        # full_video / per_frame tile the distorted timeline (quality target), then map to ref.
+        if self.strategy in ('full_video', 'per_frame'):
+            dis_clips = self.sample(total_dis)
+            ref_clips: List[List[int]] = []
+            for dis_clip in dis_clips:
+                if mode == 'index':
+                    if total_ref <= 0:
+                        ref_clips.append([0] * self.num_frames)
+                    else:
+                        ref_clips.append([
+                            min(max(int(idx), 0), total_ref - 1) for idx in dis_clip
+                        ])
+                else:
+                    if total_dis <= 1 or total_ref <= 0:
+                        ref_clips.append([0] * self.num_frames)
+                    else:
+                        t_norm = [idx / max(total_dis - 1, 1) for idx in dis_clip]
+                        ref_clips.append([
+                            min(int(round(t * max(total_ref - 1, 0))), total_ref - 1)
+                            for t in t_norm
+                        ])
+            return ref_clips, dis_clips
+
+        ref_clips = self.sample(total_ref)
+        dis_clips = []
         for clip_ref in ref_clips:
             if mode == 'index':
                 if total_dis <= 0:
@@ -142,6 +174,74 @@ class FrameSampler:
             dis_clips.append(dis_clip)
 
         return ref_clips, dis_clips
+
+    def _full_video_tile(self, total_frames: int) -> List[List[int]]:
+        """
+        Mode B: non-overlapping T-frame tiles covering the whole video.
+
+        - N < T: one clip, pad/loop to T (same as existing short-video behavior).
+        - N >= T: consecutive [0,T), [T,2T), ...; if a remainder exists, the last
+          clip rolls back to [N-T, N) so every frame is covered with real frames
+          (overlap with the previous tile is intentional).
+        """
+        t = max(1, int(self.num_frames))
+        n = int(total_frames)
+        if n <= 0:
+            return [[0] * t]
+        if n < t:
+            return [_pad_indices(list(range(n)), n, t)]
+
+        clips: List[List[int]] = []
+        start = 0
+        while start + t <= n:
+            clips.append(list(range(start, start + t)))
+            start += t
+        if start < n:
+            last = list(range(n - t, n))
+            if not clips or last != clips[-1]:
+                clips.append(last)
+        return clips
+
+    def plan_center_windows(
+        self, total_frames: int,
+    ) -> Tuple[List[List[int]], List[int]]:
+        """
+        Mode C (per-frame): center-window of length T for selected target frames.
+
+        For target frame ``f``, the window is ``[start, start+T)`` with
+        ``start = clamp(f - left, 0, N-T)`` and ``left = (T-1)//2`` (T=8 → 3),
+        so the target sits near the temporal center when not near boundaries.
+        Boundary frames share a clamped real-frame window (no loop pad unless
+        ``N < T``). Targets are ``0, stride, 2*stride, ...`` plus the last
+        frame so the curve always reaches the end.
+        """
+        t = max(1, int(self.num_frames))
+        n = int(total_frames)
+        stride = max(1, int(self.frame_stride))
+        left = (t - 1) // 2
+
+        if n <= 0:
+            self._last_frame_indices = [0]
+            return [[0] * t], [0]
+
+        targets = list(range(0, n, stride))
+        if not targets or targets[-1] != n - 1:
+            targets.append(n - 1)
+
+        if n < t:
+            self._pad_count += 1
+            base = _pad_indices(list(range(n)), n, t)
+            clips = [list(base) for _ in targets]
+            self._last_frame_indices = targets
+            return clips, targets
+
+        clips: List[List[int]] = []
+        for f in targets:
+            start = int(f) - left
+            start = max(0, min(start, n - t))
+            clips.append(list(range(start, start + t)))
+        self._last_frame_indices = targets
+        return clips, targets
 
     def _uniform(self, total_frames: int) -> List[int]:
         """Uniformly sample T frames."""

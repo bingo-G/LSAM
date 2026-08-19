@@ -10,7 +10,7 @@
 #  Positional args (all optional — defaults shown in brackets):
 #      CKPT        [weights/lsam.pth]          path to the LSAM checkpoint
 #      MANIFEST    [pairs.csv]                 manifest CSV to score
-#                                              (see README §2.3 for the schema)
+#                                              (see README §2.2 for the schema)
 #      OUTPUT_CSV  [outputs/scores.csv]        per-video prediction output
 #
 #  Environment-variable overrides (optional):

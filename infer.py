@@ -1,26 +1,17 @@
 """
 infer.py — LSAM full-reference video-quality-assessment inference.
 
-Three input modes are supported (pick one):
+Two input modes are supported (pick one):
 
   1. ``--ref FILE  --dis FILE``           (single pair)
-  2. ``--ref_dir DIR  --dis_dir DIR``      (batch, paired by basename / sequence)
-  3. ``--manifest FILE.csv``               (batch, explicit pairing in CSV)
-
-
-Timing profiler is off by default; add ``--timing`` (optionally with
-``--timing_repeats N``) to opt in.
+  2. ``--manifest FILE.csv``               (batch, explicit pairing in CSV)
 
 Usage
 -----
 Single pair:
-    python infer.py --ref /data/refs/BasketballDrive.yuv \\
-                    --dis /data/dis/BasketballDrive_QP22.yuv \\
+    python infer.py --ref /data/refs/seq.yuv \\
+                    --dis /data/dis/seq_QP22.yuv \\
                     --width 1920 --height 1080 --bitdepth 10 \\
-                    --eval_ckpt weights/lsam.pth
-
-Batch (paired by basename / sequence name):
-    python infer.py --ref_dir /data/refs --dis_dir /data/dis \\
                     --eval_ckpt weights/lsam.pth --output scores.csv
 
 Batch (explicit manifest CSV):
@@ -502,6 +493,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument('--no_parallel_clips', action='store_true', default=False,
                    help='Force-disable intra-video clip parallelism '
                         '(overrides --parallel_clips / env).')
+    p.add_argument('--full_video', action='store_true', default=False,
+                   help='Mode B: tile the whole video into consecutive '
+                        'num_frames clips (tail uses rollback overlap). '
+                        'Ignores --num_clips_test. Lazy per-chunk decode. '
+                        'Also: HMF_VQA_FULL_VIDEO=1.')
+    p.add_argument('--tile_chunk_size', type=int, default=4,
+                   help='(with --full_video / --per_frame) How many clips to '
+                        'decode+score per chunk before freeing host/GPU memory. '
+                        'Default 4.')
+    p.add_argument('--per_frame', action='store_true', default=False,
+                   help='Mode C: center-window per-frame scores (T=num_frames). '
+                        'Mutually exclusive with --full_video. '
+                        'Ignores --num_clips_test. Also: HMF_VQA_PER_FRAME=1.')
+    p.add_argument('--frame_stride', type=int, default=1,
+                   help='(with --per_frame) Score every N-th frame '
+                        '(always includes the last frame). Default 1.')
     return p
 
 
@@ -600,6 +607,15 @@ def main() -> int:
         forwarded += ['--parallel_clips', '0']
     elif args.parallel_clips:
         forwarded += ['--parallel_clips', '1']
+    if args.full_video and args.per_frame:
+        raise SystemExit('error: --full_video and --per_frame are mutually exclusive')
+    if args.full_video:
+        forwarded += ['--full_video', '1']
+        forwarded += ['--tile_chunk_size', str(max(1, int(args.tile_chunk_size)))]
+    if args.per_frame:
+        forwarded += ['--per_frame', '1']
+        forwarded += ['--tile_chunk_size', str(max(1, int(args.tile_chunk_size)))]
+        forwarded += ['--frame_stride', str(max(1, int(args.frame_stride)))]
     forwarded += extra_argv
 
     sys.argv = forwarded

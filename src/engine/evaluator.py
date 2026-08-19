@@ -2037,6 +2037,16 @@ def save_inference_csv(
         fieldnames.extend(['orig_height', 'orig_width'])
     if results and 'stage' in results[0]:
         fieldnames.insert(3, 'stage')
+    if results and 'num_clips' in results[0]:
+        fieldnames.append('num_clips')
+    if results and 'full_video' in results[0]:
+        fieldnames.append('full_video')
+    if results and 'per_frame' in results[0]:
+        fieldnames.append('per_frame')
+    if results and 'frame_stride' in results[0]:
+        fieldnames.append('frame_stride')
+    if results and 'num_frame_scores' in results[0]:
+        fieldnames.append('num_frame_scores')
     # Add timing columns if present
     has_timing = results and 'data_load_time' in results[0]
     if has_timing:
@@ -2130,6 +2140,45 @@ def save_clip_scores_csv(
             writer.writerow(row)
 
     logger.info(f"Clip scores CSV saved: {filepath} ({len(per_video)} videos, {num_clips} clips)")
+
+
+def save_frame_scores_csv(
+    per_video: List[Dict],
+    output_dir: str,
+    filename: str,
+):
+    """Save long-format per-frame scores: one row per (video, frame_idx)."""
+    if not is_main_process():
+        return
+    os.makedirs(output_dir, exist_ok=True)
+    filepath = os.path.join(output_dir, filename)
+    fieldnames = [
+        'video_id', 'dataset_name', 'stage', 'frame_idx', 'frame_score',
+        'height', 'width', 'frame_stride',
+    ]
+    n_rows = 0
+    with open(filepath, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+        writer.writeheader()
+        for r in per_video:
+            idxs = r.get('frame_indices') or []
+            scores = r.get('frame_scores') or []
+            stage = r.get('stage', '')
+            stride = r.get('frame_stride', 1)
+            for i, score in enumerate(scores):
+                fi = idxs[i] if i < len(idxs) else i
+                writer.writerow({
+                    'video_id': r.get('video_id', ''),
+                    'dataset_name': r.get('dataset_name', ''),
+                    'stage': stage,
+                    'frame_idx': int(fi),
+                    'frame_score': float(score),
+                    'height': r.get('height', 0),
+                    'width': r.get('width', 0),
+                    'frame_stride': stride,
+                })
+                n_rows += 1
+    logger.info(f"Frame scores CSV saved: {filepath} ({n_rows} rows)")
 
 
 @torch.no_grad()
@@ -2931,6 +2980,1037 @@ def evaluate(
 
 
 @torch.no_grad()
+def evaluate_full_video(
+    model: nn.Module,
+    dataset,
+    device: torch.device,
+    use_amp: bool = True,
+    dry_run: bool = False,
+    dataset_name: str = '',
+    use_only_vif_branch: bool = False,
+    enable_timing: bool = False,
+    tta_pooling: str = 'mean',
+    tta_pool_kwargs: Optional[Dict] = None,
+    return_clip_scores: bool = True,
+    tile_chunk_size: int = 4,
+    parallel_clips: bool = False,
+    output_dir: Optional[str] = None,
+    resume: bool = True,
+) -> Tuple[Dict[str, float], List[Dict]]:
+    """Full-video tile inference with lazy per-chunk decode (Mode B).
+
+    Each video is tiled into consecutive T-frame clips (last clip may roll back
+    to cover the tail). Clips are decoded in chunks of ``tile_chunk_size`` so
+    host RAM never holds the whole YUV; optional ``parallel_clips`` folds each
+    chunk into one batched forward. Video scores use the same TTA pooling as
+    sparse multi-clip eval.
+
+    Incremental checkpointing (crash-safe):
+      - After every finished video, append one JSON line to
+        ``{output_dir}/full_video_checkpoint/rank{R}.jsonl`` (flush + fsync).
+      - On restart with ``resume=True``, skip keys already present in any rank
+        file, then re-shard the remaining work across ranks.
+      - Final metrics / per_video are rebuilt from the merged checkpoint so
+        partial progress is never lost.
+
+    Multi-GPU join uses a *filesystem* rendezvous (``rank{R}.done`` markers),
+    not ``dist.barrier()`` / NCCL. Video lengths vary a lot, so NCCL barriers
+    time out when fast ranks wait on slow ones; file polling has no GPU timeout.
+    """
+    import json as _json
+    from ..data.datamodule import collate_fn
+    from ..utils.dist import get_rank, get_world_size
+
+    model.eval()
+    _pool_kwargs = dict(tta_pool_kwargs or {})
+    _pool_fn = get_tta_pooling_fn(tta_pooling)
+    tile_chunk_size = max(1, int(tile_chunk_size))
+    has_cuda = torch.cuda.is_available() and device.type == 'cuda'
+
+    rank = get_rank()
+    world = get_world_size()
+
+    def _sample_key(sample) -> str:
+        return str(getattr(sample, 'dis_path', None) or getattr(sample, 'video_id', '') or id(sample))
+
+    ckpt_dir = None
+    if output_dir:
+        ckpt_dir = os.path.join(str(output_dir), 'full_video_checkpoint')
+        try:
+            os.makedirs(ckpt_dir, exist_ok=True)
+        except Exception as e:
+            logger.warning('full_video checkpoint dir create failed: %s', e)
+            ckpt_dir = None
+
+    def _rank_path(r: int) -> str:
+        return os.path.join(ckpt_dir, f'rank{int(r)}.jsonl')
+
+    def _load_done_and_rows() -> Tuple[set, List[dict]]:
+        done: set = set()
+        rows: List[dict] = []
+        if not ckpt_dir or not os.path.isdir(ckpt_dir):
+            return done, rows
+        for name in sorted(os.listdir(ckpt_dir)):
+            if not name.startswith('rank') or not name.endswith('.jsonl'):
+                continue
+            path = os.path.join(ckpt_dir, name)
+            try:
+                with open(path, 'r') as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = _json.loads(line)
+                        except Exception:
+                            continue
+                        key = str(obj.get('key') or obj.get('dis_path') or '')
+                        if not key or key in done:
+                            continue
+                        done.add(key)
+                        rows.append(obj)
+            except Exception as e:
+                logger.warning('failed reading checkpoint %s: %s', path, e)
+        return done, rows
+
+    def _append_row(row: dict) -> None:
+        if not ckpt_dir:
+            return
+        path = _rank_path(rank)
+        with open(path, 'a') as f:
+            f.write(_json.dumps(row, ensure_ascii=False, default=str) + '\n')
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+
+    def _write_partial_csv(per_video_rows: List[dict]) -> None:
+        if not (is_main_process() and output_dir and per_video_rows):
+            return
+        try:
+            snap = os.path.join(str(output_dir), f'test_{dataset_name or "FULL"}_results.partial.csv')
+            fieldnames = [
+                'video_id', 'dataset_name', 'mos', 'stage', 'pred_raw',
+                'pred_rescaled', 'height', 'width', 'num_clips', 'full_video',
+            ]
+            with open(snap, 'w', newline='') as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+                w.writeheader()
+                for row in per_video_rows:
+                    w.writerow(row)
+        except Exception as e:
+            logger.warning('failed writing partial CSV: %s', e)
+
+    def _done_marker_path(r: int) -> str:
+        return os.path.join(ckpt_dir, f'rank{int(r)}.done')
+
+    def _mark_rank_done(n_local: int = -1) -> None:
+        """Signal this rank finished its shard (atomic file create)."""
+        if not ckpt_dir:
+            return
+        path = _done_marker_path(rank)
+        tmp = path + f'.tmp.{os.getpid()}'
+        with open(tmp, 'w') as f:
+            f.write(_json.dumps({
+                'rank': int(rank),
+                'n_local': int(n_local),
+                'pid': int(os.getpid()),
+            }, ensure_ascii=False) + '\n')
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+
+    def _wait_all_ranks_done(poll_s: float = 2.0) -> None:
+        """CPU/filesystem rendezvous — no NCCL (no GPU collective timeout)."""
+        import time as _time
+        if world <= 1:
+            return
+        if not ckpt_dir:
+            raise RuntimeError(
+                'full_video DDP requires output_dir for file rendezvous '
+                '(NCCL barrier is intentionally not used)'
+            )
+        if is_main_process():
+            logger.info(
+                'full_video: file rendezvous on %s (waiting for rank0..rank%d.done)',
+                ckpt_dir, world - 1,
+            )
+        last_log = 0.0
+        while True:
+            missing = [r for r in range(world) if not os.path.isfile(_done_marker_path(r))]
+            if not missing:
+                break
+            now = _time.time()
+            if is_main_process() and (now - last_log) >= 60.0:
+                logger.info('full_video rendezvous: still waiting on ranks %s', missing)
+                last_log = now
+            _time.sleep(poll_s)
+        if is_main_process():
+            logger.info('full_video rendezvous: all %d ranks done', world)
+
+    # Drop stale done-markers from a previous crashed run (own rank only).
+    if ckpt_dir:
+        try:
+            _stale = _done_marker_path(rank)
+            if os.path.isfile(_stale):
+                os.remove(_stale)
+        except Exception as e:
+            logger.warning('failed clearing stale done marker: %s', e)
+
+    done_keys, _ = _load_done_and_rows() if resume else (set(), [])
+    if is_main_process():
+        logger.info(
+            'full_video lazy eval: tile_chunk_size=%d parallel_clips=%s pooling=%s '
+            'ckpt=%s resume=%s done=%d',
+            tile_chunk_size, bool(parallel_clips), tta_pooling,
+            ckpt_dir or '(off)', bool(resume), len(done_keys),
+        )
+
+    samples_all = list(getattr(dataset, 'samples', []))
+    pending = [s for s in samples_all if _sample_key(s) not in done_keys]
+    if world > 1:
+        pending = [s for i, s in enumerate(pending) if i % world == rank]
+
+    if is_main_process():
+        logger.info(
+            'full_video work: total=%d pending=%d this_rank=%d (world=%d)',
+            len(samples_all), len(samples_all) - len(done_keys), len(pending), world,
+        )
+
+    _use_tqdm = is_main_process() and tqdm is not None
+    pbar = tqdm(total=len(pending), desc=f'FullVideo [{dataset_name}]',
+                unit='vid', dynamic_ncols=True, leave=True) if _use_tqdm else None
+
+    def _forward_chunk(clip_results: List[dict]) -> torch.Tensor:
+        """Run model on a list of single-clip sample dicts → scores [n]."""
+        batch = collate_fn(clip_results)
+        batch = _filter_valid_batch(batch)
+        if batch is None:
+            return torch.zeros(len(clip_results), device=device)
+
+        spatial_keys = ['gms_dis', 'gms_ref', 'resize_dis', 'resize_ref',
+                        'fupic_dis', 'fupic_ref']
+        n = len(clip_results)
+        use_parallel = bool(parallel_clips) and n > 1
+
+        if use_parallel:
+            prepared = []
+            for i in range(n):
+                one = collate_fn([clip_results[i]])
+                sp = {}
+                for k in spatial_keys:
+                    if k in one and one[k] is not None:
+                        v = one[k]
+                        sp[k] = v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+                mt = {}
+                for mk in ('height', 'width'):
+                    if mk in one and isinstance(one[mk], torch.Tensor):
+                        mt[mk] = one[mk].to(device, non_blocking=True)
+                for _raw_key in ('raw_y_dis', 'raw_u_half_dis', 'raw_v_half_dis',
+                                 'raw_y_ref', 'raw_u_half_ref', 'raw_v_half_ref'):
+                    _rv = one.get(_raw_key)
+                    if isinstance(_rv, torch.Tensor) and _rv.device != device:
+                        one[_raw_key] = _rv.to(device, non_blocking=True)
+                _apply_gpu_preprocess_legacy_pe(one, sp, device, has_cuda=has_cuda)
+                dy = one.get('dis_yuv')
+                ry = one.get('ref_yuv')
+                if isinstance(dy, torch.Tensor):
+                    dy = dy.to(device, non_blocking=True)
+                if isinstance(ry, torch.Tensor):
+                    ry = ry.to(device, non_blocking=True)
+                prepared.append((dy, ry, sp, mt))
+
+            dis_list = [p[0] for p in prepared if p[0] is not None]
+            ref_list = [p[1] for p in prepared if p[1] is not None]
+            dis_flat = torch.cat(dis_list, dim=0) if dis_list else None
+            ref_flat = torch.cat(ref_list, dim=0) if ref_list else None
+            spatial_flat: Dict[str, Any] = {}
+            keys = set()
+            for p in prepared:
+                keys.update(p[2].keys())
+            for k in keys:
+                vals = [p[2][k] for p in prepared if k in p[2] and isinstance(p[2][k], torch.Tensor)]
+                if vals:
+                    spatial_flat[k] = torch.cat(vals, dim=0)
+            meta_flat = {}
+            for mk in ('height', 'width'):
+                vals = [p[3][mk] for p in prepared if mk in p[3]]
+                if vals:
+                    meta_flat[mk] = torch.cat(vals, dim=0)
+            with autocast(enabled=use_amp):
+                outputs = model(dis_flat, ref_flat, spatial_flat, meta_flat,
+                                use_only_vif_branch=use_only_vif_branch)
+            return outputs['score'].detach().view(-1)
+
+        scores = []
+        for i in range(n):
+            one = collate_fn([clip_results[i]])
+            sp = {}
+            for k in spatial_keys:
+                if k in one and one[k] is not None:
+                    v = one[k]
+                    sp[k] = v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+            mt = {}
+            for mk in ('height', 'width'):
+                if mk in one and isinstance(one[mk], torch.Tensor):
+                    mt[mk] = one[mk].to(device, non_blocking=True)
+            for _raw_key in ('raw_y_dis', 'raw_u_half_dis', 'raw_v_half_dis',
+                             'raw_y_ref', 'raw_u_half_ref', 'raw_v_half_ref'):
+                _rv = one.get(_raw_key)
+                if isinstance(_rv, torch.Tensor) and _rv.device != device:
+                    one[_raw_key] = _rv.to(device, non_blocking=True)
+            _apply_gpu_preprocess_legacy_pe(one, sp, device, has_cuda=has_cuda)
+            dy = one.get('dis_yuv')
+            ry = one.get('ref_yuv')
+            if isinstance(dy, torch.Tensor):
+                dy = dy.to(device, non_blocking=True)
+            if isinstance(ry, torch.Tensor):
+                ry = ry.to(device, non_blocking=True)
+            with autocast(enabled=use_amp):
+                outputs = model(dy, ry, sp, mt, use_only_vif_branch=use_only_vif_branch)
+            scores.append(outputs['score'].detach().view(-1))
+            del dy, ry, sp, mt, outputs, one
+            if has_cuda:
+                torch.cuda.empty_cache()
+        return torch.cat(scores, dim=0)
+
+    for vid_i, sample in enumerate(pending):
+        if dry_run and vid_i >= 1:
+            break
+        try:
+            dis_clips, ref_clips, plan_meta = dataset.plan_full_video_clips(sample)
+            K = len(dis_clips)
+            clip_score_list: List[float] = []
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _load_fv_range(s0: int, s1: int):
+                refs = ref_clips[s0:s1] if ref_clips is not None else None
+                return dataset.load_clip_batch(
+                    sample, dis_clips[s0:s1], refs, plan_meta=plan_meta,
+                )
+
+            with ThreadPoolExecutor(max_workers=1) as _pool:
+                _next_fut = None
+                for start in range(0, K, tile_chunk_size):
+                    end = min(start + tile_chunk_size, K)
+                    if _next_fut is not None:
+                        chunk_results = _next_fut.result()
+                        _next_fut = None
+                    else:
+                        chunk_results = _load_fv_range(start, end)
+                    nxt = end
+                    if nxt < K:
+                        n1 = min(nxt + tile_chunk_size, K)
+                        _next_fut = _pool.submit(_load_fv_range, nxt, n1)
+                    chunk_scores = _forward_chunk(chunk_results)
+                    clip_score_list.extend(
+                        [float(x) for x in chunk_scores.detach().cpu().view(-1).tolist()]
+                    )
+                    del chunk_results, chunk_scores
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                if _next_fut is not None:
+                    try:
+                        _next_fut.result()
+                    except Exception:
+                        pass
+
+            if not clip_score_list:
+                raise RuntimeError(f'full_video produced 0 clips for {sample.video_id}')
+            score_t = torch.tensor(clip_score_list, dtype=torch.float32).view(1, -1)
+            pred_raw = float(_pool_fn(score_t, **_pool_kwargs).view(-1)[0].item())
+
+            row = {
+                'key': _sample_key(sample),
+                'dis_path': str(getattr(sample, 'dis_path', '') or ''),
+                'video_id': str(sample.video_id),
+                'dataset_name': str(sample.dataset_name or dataset_name),
+                'mos': float(sample.mos),
+                'pred_raw': pred_raw,
+                'pred_score': pred_raw,
+                'pred_rescaled': pred_raw,
+                'height': int(sample.height or 0),
+                'width': int(sample.width or 0),
+                'num_clips': int(K),
+                'full_video': 1,
+                'rank': int(rank),
+            }
+            if sample.stage is not None:
+                row['stage'] = sample.stage
+            if return_clip_scores:
+                row['clip_scores'] = clip_score_list
+            _append_row(row)
+
+            if is_main_process() and (vid_i + 1) % 5 == 0:
+                # Mid-run snapshot from all rank JSONL (raw scores; final CSV uses rescale).
+                try:
+                    _, snap_rows = _load_done_and_rows()
+                    if snap_rows:
+                        order = {_sample_key(s): i for i, s in enumerate(samples_all)}
+                        snap_rows.sort(
+                            key=lambda r: order.get(str(r.get('key') or r.get('dis_path') or ''), 10 ** 12)
+                        )
+                        snap_pv = []
+                        for r in snap_rows:
+                            snap_pv.append({
+                                'video_id': str(r.get('video_id', '')),
+                                'dataset_name': str(r.get('dataset_name', dataset_name)),
+                                'mos': float(r.get('mos', 0.0)),
+                                'pred_raw': float(r.get('pred_raw', 0.0)),
+                                'pred_rescaled': float(r.get('pred_raw', 0.0)),
+                                'height': int(r.get('height', 0) or 0),
+                                'width': int(r.get('width', 0) or 0),
+                                'num_clips': int(r.get('num_clips', 0) or 0),
+                                'full_video': 1,
+                                **({'stage': r['stage']} if r.get('stage', None) is not None else {}),
+                            })
+                        _write_partial_csv(snap_pv)
+                except Exception as e:
+                    logger.warning('mid-run partial CSV failed: %s', e)
+                logger.info(
+                    'full_video progress %d/%d  last=%s K=%d pred=%.6f ckpt_done≈%d',
+                    vid_i + 1, len(pending), sample.video_id, K, pred_raw,
+                    len(done_keys) + vid_i + 1,
+                )
+        except Exception as e:
+            logger.warning('full_video failed on %s: %s', getattr(sample, 'dis_path', '?'), e)
+            if dry_run:
+                raise
+        if pbar is not None:
+            pbar.update(1)
+            pbar.set_postfix(vid=str(getattr(sample, 'video_id', ''))[:24])
+
+    if pbar is not None:
+        pbar.close()
+
+    # File rendezvous instead of dist.barrier()/NCCL: fast ranks idle on CPU
+    # while slow ranks finish long videos — no collective timeout.
+    _mark_rank_done(n_local=len(pending))
+    _wait_all_ranks_done()
+
+    # Rebuild final table from durable checkpoints (includes prior resumed rows).
+    _, ckpt_rows = _load_done_and_rows()
+    if not ckpt_rows:
+        metrics = {'SRCC': 0.0, 'PLCC': 0.0, 'KRCC': 0.0, 'RMSE': 0.0}
+        model.train()
+        return metrics, []
+
+    order = {_sample_key(s): i for i, s in enumerate(samples_all)}
+    ckpt_rows.sort(key=lambda r: order.get(str(r.get('key') or r.get('dis_path') or ''), 10 ** 12))
+
+    all_preds_t = np.asarray([float(r.get('pred_raw', 0.0)) for r in ckpt_rows], dtype=np.float64)
+    all_targets_t = np.asarray([float(r.get('mos', 0.0)) for r in ckpt_rows], dtype=np.float64)
+    preds_rescaled = _rescale(all_preds_t, all_targets_t)
+    metrics = compute_all_metrics(preds_rescaled, all_targets_t)
+    raw_metrics = compute_all_metrics(all_preds_t, all_targets_t)
+    metrics['raw_SRCC'] = raw_metrics['SRCC']
+    metrics['raw_PLCC'] = raw_metrics['PLCC']
+    metrics['raw_KRCC'] = raw_metrics['KRCC']
+    metrics['raw_RMSE'] = raw_metrics['RMSE']
+
+    per_video = []
+    for i, r in enumerate(ckpt_rows):
+        row = {
+            'video_id': str(r.get('video_id', '')),
+            'dataset_name': str(r.get('dataset_name', dataset_name)),
+            'mos': float(r.get('mos', 0.0)),
+            'pred_score': float(preds_rescaled[i]),
+            'pred_raw': float(r.get('pred_raw', 0.0)),
+            'pred_rescaled': float(preds_rescaled[i]),
+            'height': int(r.get('height', 0) or 0),
+            'width': int(r.get('width', 0) or 0),
+            'num_clips': int(r.get('num_clips', 0) or 0),
+            'full_video': 1,
+        }
+        if r.get('stage', None) is not None:
+            row['stage'] = r['stage']
+        if return_clip_scores and isinstance(r.get('clip_scores', None), list):
+            row['clip_scores'] = r['clip_scores']
+        per_video.append(row)
+
+    _write_partial_csv(per_video)
+
+    if is_main_process():
+        logger.info(
+            'full_video done: %d videos  SRCC=%.4f PLCC=%.4f  ckpt=%s',
+            len(per_video), metrics.get('SRCC', 0.0), metrics.get('PLCC', 0.0),
+            ckpt_dir or '(off)',
+        )
+
+    model.train()
+    return metrics, per_video
+
+
+@torch.no_grad()
+def evaluate_per_frame(
+    model: nn.Module,
+    dataset,
+    device: torch.device,
+    use_amp: bool = True,
+    dry_run: bool = False,
+    dataset_name: str = '',
+    use_only_vif_branch: bool = False,
+    enable_timing: bool = False,
+    tta_pooling: str = 'mean',
+    tta_pool_kwargs: Optional[Dict] = None,
+    return_frame_scores: bool = True,
+    tile_chunk_size: int = 4,
+    parallel_clips: bool = False,
+    frame_stride: int = 1,
+    output_dir: Optional[str] = None,
+    resume: bool = True,
+) -> Tuple[Dict[str, float], List[Dict]]:
+    """Per-frame center-window inference (Mode C), lazy like full_video.
+
+    For each target frame ``f`` (stride-sampled), scores a T-frame window
+    centered near ``f`` with boundary clamp. Video score = TTA pool over
+    frame scores (default mean). Unique windows are scored once and remapped.
+
+    Checkpoint / DDP rendezvous mirrors ``evaluate_full_video`` under
+    ``{output_dir}/per_frame_checkpoint/``.
+    """
+    import json as _json
+    from ..data.datamodule import collate_fn
+    from ..utils.dist import get_rank, get_world_size
+
+    model.eval()
+    _pool_kwargs = dict(tta_pool_kwargs or {})
+    _pool_fn = get_tta_pooling_fn(tta_pooling)
+    tile_chunk_size = max(1, int(tile_chunk_size))
+    frame_stride = max(1, int(frame_stride))
+    has_cuda = torch.cuda.is_available() and device.type == 'cuda'
+
+    # Ensure sampler stride matches CLI (dataset may have been built earlier).
+    try:
+        dataset.frame_sampler.frame_stride = frame_stride
+        dataset.frame_sampler.strategy = 'per_frame'
+    except Exception:
+        pass
+
+    rank = get_rank()
+    world = get_world_size()
+
+    def _sample_key(sample) -> str:
+        return str(getattr(sample, 'dis_path', None) or getattr(sample, 'video_id', '') or id(sample))
+
+    ckpt_dir = None
+    if output_dir:
+        ckpt_dir = os.path.join(str(output_dir), 'per_frame_checkpoint')
+        try:
+            os.makedirs(ckpt_dir, exist_ok=True)
+        except Exception as e:
+            logger.warning('per_frame checkpoint dir create failed: %s', e)
+            ckpt_dir = None
+
+    def _rank_path(r: int) -> str:
+        return os.path.join(ckpt_dir, f'rank{int(r)}.jsonl')
+
+    def _load_done_and_rows() -> Tuple[set, List[dict]]:
+        done: set = set()
+        rows: List[dict] = []
+        if not ckpt_dir or not os.path.isdir(ckpt_dir):
+            return done, rows
+        for name in sorted(os.listdir(ckpt_dir)):
+            if not name.startswith('rank') or not name.endswith('.jsonl'):
+                continue
+            path = os.path.join(ckpt_dir, name)
+            try:
+                with open(path, 'r') as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = _json.loads(line)
+                        except Exception:
+                            continue
+                        key = str(obj.get('key') or obj.get('dis_path') or '')
+                        if not key or key in done:
+                            continue
+                        done.add(key)
+                        rows.append(obj)
+            except Exception as e:
+                logger.warning('failed reading checkpoint %s: %s', path, e)
+        return done, rows
+
+    def _append_row(row: dict) -> None:
+        if not ckpt_dir:
+            return
+        path = _rank_path(rank)
+        with open(path, 'a') as f:
+            f.write(_json.dumps(row, ensure_ascii=False, default=str) + '\n')
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+
+    def _write_partial_csv(per_video_rows: List[dict]) -> None:
+        if not (is_main_process() and output_dir and per_video_rows):
+            return
+        try:
+            snap = os.path.join(str(output_dir), f'test_{dataset_name or "FULL"}_results.partial.csv')
+            fieldnames = [
+                'video_id', 'dataset_name', 'mos', 'stage', 'pred_raw',
+                'pred_rescaled', 'height', 'width', 'num_frame_scores',
+                'per_frame', 'frame_stride',
+            ]
+            with open(snap, 'w', newline='') as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+                w.writeheader()
+                for row in per_video_rows:
+                    w.writerow(row)
+        except Exception as e:
+            logger.warning('failed writing partial CSV: %s', e)
+
+    def _done_marker_path(r: int) -> str:
+        return os.path.join(ckpt_dir, f'rank{int(r)}.done')
+
+    def _mark_rank_done(n_local: int = -1) -> None:
+        if not ckpt_dir:
+            return
+        path = _done_marker_path(rank)
+        tmp = path + f'.tmp.{os.getpid()}'
+        with open(tmp, 'w') as f:
+            f.write(_json.dumps({
+                'rank': int(rank),
+                'n_local': int(n_local),
+                'pid': int(os.getpid()),
+            }, ensure_ascii=False) + '\n')
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+
+    def _wait_all_ranks_done(poll_s: float = 2.0) -> None:
+        import time as _time
+        if world <= 1:
+            return
+        if not ckpt_dir:
+            raise RuntimeError(
+                'per_frame DDP requires output_dir for file rendezvous '
+                '(NCCL barrier is intentionally not used)'
+            )
+        if is_main_process():
+            logger.info(
+                'per_frame: file rendezvous on %s (waiting for rank0..rank%d.done)',
+                ckpt_dir, world - 1,
+            )
+        last_log = 0.0
+        while True:
+            missing = [r for r in range(world) if not os.path.isfile(_done_marker_path(r))]
+            if not missing:
+                break
+            now = _time.time()
+            if is_main_process() and (now - last_log) >= 60.0:
+                logger.info('per_frame rendezvous: still waiting on ranks %s', missing)
+                last_log = now
+            _time.sleep(poll_s)
+        if is_main_process():
+            logger.info('per_frame rendezvous: all %d ranks done', world)
+
+    if ckpt_dir:
+        try:
+            _stale = _done_marker_path(rank)
+            if os.path.isfile(_stale):
+                os.remove(_stale)
+        except Exception as e:
+            logger.warning('failed clearing stale done marker: %s', e)
+
+    done_keys, _ = _load_done_and_rows() if resume else (set(), [])
+    if is_main_process():
+        logger.info(
+            'per_frame lazy eval: tile_chunk_size=%d parallel_clips=%s pooling=%s '
+            'frame_stride=%d ckpt=%s resume=%s done=%d',
+            tile_chunk_size, bool(parallel_clips), tta_pooling, frame_stride,
+            ckpt_dir or '(off)', bool(resume), len(done_keys),
+        )
+
+    samples_all = list(getattr(dataset, 'samples', []))
+    pending = [s for s in samples_all if _sample_key(s) not in done_keys]
+    if world > 1:
+        pending = [s for i, s in enumerate(pending) if i % world == rank]
+
+    if is_main_process():
+        logger.info(
+            'per_frame work: total=%d pending=%d this_rank=%d (world=%d)',
+            len(samples_all), len(samples_all) - len(done_keys), len(pending), world,
+        )
+
+    _use_tqdm = is_main_process() and tqdm is not None
+    pbar = tqdm(total=len(pending), desc=f'PerFrame [{dataset_name}]',
+                unit='vid', dynamic_ncols=True, leave=True) if _use_tqdm else None
+
+    def _forward_chunk(clip_results: List[dict], use_parallel: Optional[bool] = None) -> torch.Tensor:
+        batch = collate_fn(clip_results)
+        batch = _filter_valid_batch(batch)
+        if batch is None:
+            return torch.zeros(len(clip_results), device=device)
+
+        spatial_keys = ['gms_dis', 'gms_ref', 'resize_dis', 'resize_ref',
+                        'fupic_dis', 'fupic_ref']
+        n = len(clip_results)
+        if use_parallel is None:
+            use_parallel = bool(parallel_clips) and n > 1
+        else:
+            use_parallel = bool(use_parallel) and n > 1
+
+        if use_parallel:
+            prepared = []
+            for i in range(n):
+                one = collate_fn([clip_results[i]])
+                sp = {}
+                for k in spatial_keys:
+                    if k in one and one[k] is not None:
+                        v = one[k]
+                        sp[k] = v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+                mt = {}
+                for mk in ('height', 'width'):
+                    if mk in one and isinstance(one[mk], torch.Tensor):
+                        mt[mk] = one[mk].to(device, non_blocking=True)
+                for _raw_key in ('raw_y_dis', 'raw_u_half_dis', 'raw_v_half_dis',
+                                 'raw_y_ref', 'raw_u_half_ref', 'raw_v_half_ref'):
+                    _rv = one.get(_raw_key)
+                    if isinstance(_rv, torch.Tensor) and _rv.device != device:
+                        one[_raw_key] = _rv.to(device, non_blocking=True)
+                _apply_gpu_preprocess_legacy_pe(one, sp, device, has_cuda=has_cuda)
+                dy = one.get('dis_yuv')
+                ry = one.get('ref_yuv')
+                if isinstance(dy, torch.Tensor):
+                    dy = dy.to(device, non_blocking=True)
+                if isinstance(ry, torch.Tensor):
+                    ry = ry.to(device, non_blocking=True)
+                prepared.append((dy, ry, sp, mt))
+
+            dis_list = [p[0] for p in prepared if p[0] is not None]
+            ref_list = [p[1] for p in prepared if p[1] is not None]
+            dis_flat = torch.cat(dis_list, dim=0) if dis_list else None
+            ref_flat = torch.cat(ref_list, dim=0) if ref_list else None
+            spatial_flat: Dict[str, Any] = {}
+            keys = set()
+            for p in prepared:
+                keys.update(p[2].keys())
+            for k in keys:
+                vals = [p[2][k] for p in prepared if k in p[2] and isinstance(p[2][k], torch.Tensor)]
+                if vals:
+                    spatial_flat[k] = torch.cat(vals, dim=0)
+            meta_flat = {}
+            for mk in ('height', 'width'):
+                vals = [p[3][mk] for p in prepared if mk in p[3]]
+                if vals:
+                    meta_flat[mk] = torch.cat(vals, dim=0)
+            with autocast(enabled=use_amp):
+                outputs = model(dis_flat, ref_flat, spatial_flat, meta_flat,
+                                use_only_vif_branch=use_only_vif_branch)
+            return outputs['score'].detach().view(-1)
+
+        scores = []
+        for i in range(n):
+            one = collate_fn([clip_results[i]])
+            sp = {}
+            for k in spatial_keys:
+                if k in one and one[k] is not None:
+                    v = one[k]
+                    sp[k] = v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+            mt = {}
+            for mk in ('height', 'width'):
+                if mk in one and isinstance(one[mk], torch.Tensor):
+                    mt[mk] = one[mk].to(device, non_blocking=True)
+            for _raw_key in ('raw_y_dis', 'raw_u_half_dis', 'raw_v_half_dis',
+                             'raw_y_ref', 'raw_u_half_ref', 'raw_v_half_ref'):
+                _rv = one.get(_raw_key)
+                if isinstance(_rv, torch.Tensor) and _rv.device != device:
+                    one[_raw_key] = _rv.to(device, non_blocking=True)
+            _apply_gpu_preprocess_legacy_pe(one, sp, device, has_cuda=has_cuda)
+            dy = one.get('dis_yuv')
+            ry = one.get('ref_yuv')
+            if isinstance(dy, torch.Tensor):
+                dy = dy.to(device, non_blocking=True)
+            if isinstance(ry, torch.Tensor):
+                ry = ry.to(device, non_blocking=True)
+            with autocast(enabled=use_amp):
+                outputs = model(dy, ry, sp, mt, use_only_vif_branch=use_only_vif_branch)
+            scores.append(outputs['score'].detach().view(-1))
+            del dy, ry, sp, mt, outputs, one
+            if has_cuda:
+                torch.cuda.empty_cache()
+        return torch.cat(scores, dim=0)
+
+    def _score_windows(
+        sample,
+        uniq_dis: List[List[int]],
+        uniq_ref: List[Optional[List[int]]],
+        plan_meta: dict,
+        chunk_sz: int,
+        par: bool,
+        prefetch: bool,
+    ) -> List[float]:
+        scores: List[float] = []
+        chunk_sz = max(1, int(chunk_sz))
+        n_u = len(uniq_dis)
+
+        def _load_range(s0: int, s1: int):
+            refs = uniq_ref[s0:s1] if any(x is not None for x in uniq_ref[s0:s1]) else None
+            return dataset.load_clip_batch(
+                sample, uniq_dis[s0:s1], refs, plan_meta=plan_meta,
+            )
+
+        if prefetch and n_u > chunk_sz:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as _pool:
+                _next_fut = None
+                for start in range(0, n_u, chunk_sz):
+                    end = min(start + chunk_sz, n_u)
+                    if _next_fut is not None:
+                        chunk_results = _next_fut.result()
+                        _next_fut = None
+                    else:
+                        chunk_results = _load_range(start, end)
+                    nxt = end
+                    if nxt < n_u:
+                        _next_fut = _pool.submit(_load_range, nxt, min(nxt + chunk_sz, n_u))
+                    chunk_scores = _forward_chunk(chunk_results, use_parallel=par)
+                    scores.extend([float(x) for x in chunk_scores.detach().cpu().view(-1).tolist()])
+                    del chunk_results, chunk_scores
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                if _next_fut is not None:
+                    try:
+                        _next_fut.result()
+                    except Exception:
+                        pass
+        else:
+            for start in range(0, n_u, chunk_sz):
+                end = min(start + chunk_sz, n_u)
+                chunk_results = _load_range(start, end)
+                chunk_scores = _forward_chunk(chunk_results, use_parallel=par)
+                scores.extend([float(x) for x in chunk_scores.detach().cpu().view(-1).tolist()])
+                del chunk_results, chunk_scores
+                if has_cuda:
+                    torch.cuda.empty_cache()
+        return scores
+
+    for vid_i, sample in enumerate(pending):
+        if dry_run and vid_i >= 1:
+            break
+        uniq_dis: List[List[int]] = []
+        uniq_ref: List[Optional[List[int]]] = []
+        remap: List[int] = []
+        dis_clips: List[List[int]] = []
+        frame_indices: List[int] = []
+        plan_meta: dict = {}
+        logger.info(
+            'per_frame start %d/%d  %s',
+            vid_i + 1, len(pending), getattr(sample, 'video_id', ''),
+        )
+        try:
+            dis_clips, ref_clips, plan_meta = dataset.plan_per_frame_clips(sample)
+            frame_indices = [int(x) for x in (plan_meta.get('frame_indices') or list(range(len(dis_clips))))]
+            # Deduplicate identical windows (common near boundaries).
+            seen: Dict[Tuple[int, ...], int] = {}
+            for ci, dclip in enumerate(dis_clips):
+                key = tuple(int(x) for x in dclip)
+                if key not in seen:
+                    seen[key] = len(uniq_dis)
+                    uniq_dis.append(list(dclip))
+                    uniq_ref.append(ref_clips[ci] if ref_clips is not None else None)
+                remap.append(seen[key])
+
+            uniq_scores = _score_windows(
+                sample, uniq_dis, uniq_ref, plan_meta,
+                chunk_sz=tile_chunk_size, par=bool(parallel_clips), prefetch=True,
+            )
+            if not uniq_scores:
+                raise RuntimeError(f'per_frame produced 0 clips for {sample.video_id}')
+            frame_score_list = [uniq_scores[remap[i]] for i in range(len(dis_clips))]
+            score_t = torch.tensor(frame_score_list, dtype=torch.float32).view(1, -1)
+            pred_raw = float(_pool_fn(score_t, **_pool_kwargs).view(-1)[0].item())
+
+            row = {
+                'key': _sample_key(sample),
+                'dis_path': str(getattr(sample, 'dis_path', '') or ''),
+                'video_id': str(sample.video_id),
+                'dataset_name': str(sample.dataset_name or dataset_name),
+                'mos': float(sample.mos),
+                'pred_raw': pred_raw,
+                'pred_score': pred_raw,
+                'pred_rescaled': pred_raw,
+                'height': int(sample.height or 0),
+                'width': int(sample.width or 0),
+                'num_clips': int(len(uniq_dis)),
+                'num_frame_scores': int(len(frame_score_list)),
+                'per_frame': 1,
+                'frame_stride': int(frame_stride),
+                'rank': int(rank),
+            }
+            if sample.stage is not None:
+                row['stage'] = sample.stage
+            if return_frame_scores:
+                row['frame_indices'] = frame_indices
+                row['frame_scores'] = frame_score_list
+            _append_row(row)
+
+            if is_main_process() and (vid_i + 1) % 5 == 0:
+                try:
+                    _, snap_rows = _load_done_and_rows()
+                    if snap_rows:
+                        order = {_sample_key(s): i for i, s in enumerate(samples_all)}
+                        snap_rows.sort(
+                            key=lambda r: order.get(str(r.get('key') or r.get('dis_path') or ''), 10 ** 12)
+                        )
+                        snap_pv = []
+                        for r in snap_rows:
+                            snap_pv.append({
+                                'video_id': str(r.get('video_id', '')),
+                                'dataset_name': str(r.get('dataset_name', dataset_name)),
+                                'mos': float(r.get('mos', 0.0)),
+                                'pred_raw': float(r.get('pred_raw', 0.0)),
+                                'pred_rescaled': float(r.get('pred_raw', 0.0)),
+                                'height': int(r.get('height', 0) or 0),
+                                'width': int(r.get('width', 0) or 0),
+                                'num_frame_scores': int(r.get('num_frame_scores', 0) or 0),
+                                'per_frame': 1,
+                                'frame_stride': int(r.get('frame_stride', frame_stride) or frame_stride),
+                                **({'stage': r['stage']} if r.get('stage', None) is not None else {}),
+                            })
+                        _write_partial_csv(snap_pv)
+                except Exception as e:
+                    logger.warning('mid-run partial CSV failed: %s', e)
+                logger.info(
+                    'per_frame progress %d/%d  last=%s frames=%d uniq=%d pred=%.6f',
+                    vid_i + 1, len(pending), sample.video_id,
+                    len(frame_score_list), len(uniq_dis), pred_raw,
+                )
+        except Exception as e:
+            is_oom = 'out of memory' in str(e).lower()
+            logger.warning('per_frame failed on %s: %s', getattr(sample, 'dis_path', '?'), e)
+            if dry_run:
+                raise
+            if is_oom and uniq_dis:
+                try:
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+                    logger.warning(
+                        'per_frame OOM retry serial chunk=1 on %s',
+                        getattr(sample, 'video_id', '?'),
+                    )
+                    uniq_scores = _score_windows(
+                        sample, uniq_dis, uniq_ref, plan_meta,
+                        chunk_sz=1, par=False, prefetch=False,
+                    )
+                    if not uniq_scores:
+                        raise RuntimeError('OOM retry produced 0 clips')
+                    frame_score_list = [uniq_scores[remap[i]] for i in range(len(dis_clips))]
+                    score_t = torch.tensor(frame_score_list, dtype=torch.float32).view(1, -1)
+                    pred_raw = float(_pool_fn(score_t, **_pool_kwargs).view(-1)[0].item())
+                    row = {
+                        'key': _sample_key(sample),
+                        'dis_path': str(getattr(sample, 'dis_path', '') or ''),
+                        'video_id': str(sample.video_id),
+                        'dataset_name': str(sample.dataset_name or dataset_name),
+                        'mos': float(sample.mos),
+                        'pred_raw': pred_raw,
+                        'pred_score': pred_raw,
+                        'pred_rescaled': pred_raw,
+                        'height': int(sample.height or 0),
+                        'width': int(sample.width or 0),
+                        'num_clips': int(len(uniq_dis)),
+                        'num_frame_scores': int(len(frame_score_list)),
+                        'per_frame': 1,
+                        'frame_stride': int(frame_stride),
+                        'rank': int(rank),
+                    }
+                    if sample.stage is not None:
+                        row['stage'] = sample.stage
+                    if return_frame_scores:
+                        row['frame_indices'] = frame_indices
+                        row['frame_scores'] = frame_score_list
+                    _append_row(row)
+                    logger.info(
+                        'per_frame OOM retry ok %s pred=%.6f frames=%d',
+                        sample.video_id, pred_raw, len(frame_score_list),
+                    )
+                except Exception as e2:
+                    logger.warning(
+                        'per_frame OOM retry also failed on %s: %s',
+                        getattr(sample, 'dis_path', '?'), e2,
+                    )
+                    if has_cuda:
+                        torch.cuda.empty_cache()
+        if pbar is not None:
+            pbar.update(1)
+            pbar.set_postfix(vid=str(getattr(sample, 'video_id', ''))[:24])
+
+    if pbar is not None:
+        pbar.close()
+
+    _mark_rank_done(n_local=len(pending))
+    _wait_all_ranks_done()
+
+    _, ckpt_rows = _load_done_and_rows()
+    if not ckpt_rows:
+        metrics = {'SRCC': 0.0, 'PLCC': 0.0, 'KRCC': 0.0, 'RMSE': 0.0}
+        model.train()
+        return metrics, []
+
+    order = {_sample_key(s): i for i, s in enumerate(samples_all)}
+    ckpt_rows.sort(key=lambda r: order.get(str(r.get('key') or r.get('dis_path') or ''), 10 ** 12))
+
+    all_preds_t = np.asarray([float(r.get('pred_raw', 0.0)) for r in ckpt_rows], dtype=np.float64)
+    all_targets_t = np.asarray([float(r.get('mos', 0.0)) for r in ckpt_rows], dtype=np.float64)
+    preds_rescaled = _rescale(all_preds_t, all_targets_t)
+    metrics = compute_all_metrics(preds_rescaled, all_targets_t)
+    raw_metrics = compute_all_metrics(all_preds_t, all_targets_t)
+    metrics['raw_SRCC'] = raw_metrics['SRCC']
+    metrics['raw_PLCC'] = raw_metrics['PLCC']
+    metrics['raw_KRCC'] = raw_metrics['KRCC']
+    metrics['raw_RMSE'] = raw_metrics['RMSE']
+
+    per_video = []
+    for i, r in enumerate(ckpt_rows):
+        row = {
+            'video_id': str(r.get('video_id', '')),
+            'dataset_name': str(r.get('dataset_name', dataset_name)),
+            'mos': float(r.get('mos', 0.0)),
+            'pred_score': float(preds_rescaled[i]),
+            'pred_raw': float(r.get('pred_raw', 0.0)),
+            'pred_rescaled': float(preds_rescaled[i]),
+            'height': int(r.get('height', 0) or 0),
+            'width': int(r.get('width', 0) or 0),
+            'num_clips': int(r.get('num_clips', 0) or 0),
+            'num_frame_scores': int(r.get('num_frame_scores', 0) or 0),
+            'per_frame': 1,
+            'frame_stride': int(r.get('frame_stride', frame_stride) or frame_stride),
+        }
+        if r.get('stage', None) is not None:
+            row['stage'] = r['stage']
+        if return_frame_scores:
+            if isinstance(r.get('frame_scores', None), list):
+                row['frame_scores'] = r['frame_scores']
+            if isinstance(r.get('frame_indices', None), list):
+                row['frame_indices'] = r['frame_indices']
+        per_video.append(row)
+
+    _write_partial_csv(per_video)
+
+    if is_main_process():
+        logger.info(
+            'per_frame done: %d videos  SRCC=%.4f PLCC=%.4f  ckpt=%s',
+            len(per_video), metrics.get('SRCC', 0.0), metrics.get('PLCC', 0.0),
+            ckpt_dir or '(off)',
+        )
+
+    model.train()
+    return metrics, per_video
+
+
+@torch.no_grad()
 def evaluate_cvqm_by_phase(
     model: nn.Module,
     dataloader: torch.utils.data.DataLoader,
@@ -2945,6 +4025,13 @@ def evaluate_cvqm_by_phase(
     return_clip_scores: bool = False,
     timing_warmup_batches: int = 0,
     parallel_clips: bool = False,
+    full_video: bool = False,
+    per_frame: bool = False,
+    dataset=None,
+    tile_chunk_size: int = 4,
+    frame_stride: int = 1,
+    output_dir: Optional[str] = None,
+    resume: bool = True,
 ) -> Tuple[Dict[str, Dict[str, float]], List[Dict]]:
     """
     CVQM phase-based evaluation: evaluates the full CVQM test set,
@@ -2955,22 +4042,66 @@ def evaluate_cvqm_by_phase(
         results_dict keys: 'all', 'phase1', 'phase2' each with SRCC/PLCC/KRCC/RMSE
     """
     # Run full evaluation first
-    metrics_all, per_video = evaluate(
-        model,
-        dataloader,
-        device,
-        use_amp,
-        dry_run,
-        dataset_name='CVQM',
-        use_only_vif_branch=use_only_vif_branch,
-        tta_hflip=tta_hflip,
-        enable_timing=enable_timing,
-        tta_pooling=tta_pooling,
-        tta_pool_kwargs=tta_pool_kwargs,
-        return_clip_scores=return_clip_scores,
-        timing_warmup_batches=timing_warmup_batches,
-        parallel_clips=parallel_clips,
-    )
+    if full_video and per_frame:
+        raise ValueError('full_video and per_frame are mutually exclusive')
+    if per_frame:
+        if dataset is None:
+            raise ValueError('evaluate_cvqm_by_phase(per_frame=True) requires dataset=')
+        metrics_all, per_video = evaluate_per_frame(
+            model,
+            dataset,
+            device,
+            use_amp=use_amp,
+            dry_run=dry_run,
+            dataset_name='CVQM',
+            use_only_vif_branch=use_only_vif_branch,
+            enable_timing=enable_timing,
+            tta_pooling=tta_pooling,
+            tta_pool_kwargs=tta_pool_kwargs,
+            return_frame_scores=True,
+            tile_chunk_size=tile_chunk_size,
+            parallel_clips=parallel_clips,
+            frame_stride=frame_stride,
+            output_dir=output_dir,
+            resume=resume,
+        )
+    elif full_video:
+        if dataset is None:
+            raise ValueError('evaluate_cvqm_by_phase(full_video=True) requires dataset=')
+        metrics_all, per_video = evaluate_full_video(
+            model,
+            dataset,
+            device,
+            use_amp=use_amp,
+            dry_run=dry_run,
+            dataset_name='CVQM',
+            use_only_vif_branch=use_only_vif_branch,
+            enable_timing=enable_timing,
+            tta_pooling=tta_pooling,
+            tta_pool_kwargs=tta_pool_kwargs,
+            return_clip_scores=True,
+            tile_chunk_size=tile_chunk_size,
+            parallel_clips=parallel_clips,
+            output_dir=output_dir,
+            resume=resume,
+        )
+    else:
+        metrics_all, per_video = evaluate(
+            model,
+            dataloader,
+            device,
+            use_amp,
+            dry_run,
+            dataset_name='CVQM',
+            use_only_vif_branch=use_only_vif_branch,
+            tta_hflip=tta_hflip,
+            enable_timing=enable_timing,
+            tta_pooling=tta_pooling,
+            tta_pool_kwargs=tta_pool_kwargs,
+            return_clip_scores=return_clip_scores,
+            timing_warmup_batches=timing_warmup_batches,
+            parallel_clips=parallel_clips,
+        )
 
     # ── Per-phase 5PL fitting (Phase1 5PL alone + Phase2 5PL alone) ──
     # Each phase independently performs 5PL fitting internally; the total

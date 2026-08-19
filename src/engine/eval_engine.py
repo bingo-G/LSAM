@@ -41,7 +41,9 @@ from src.data.datasets.base_dataset import (
     resolve_sampled_clip_cache_root,
 )
 from src.engine.evaluator import (
-    evaluate, evaluate_cvqm_by_phase, save_inference_csv, print_timing_report,
+    evaluate, evaluate_cvqm_by_phase, evaluate_full_video, evaluate_per_frame,
+    save_inference_csv, save_clip_scores_csv, save_frame_scores_csv,
+    print_timing_report,
     TTA_SCHEMES, get_tta_scheme, list_tta_schemes, list_tta_pooling_strategies,
 )
 from src.engine.ckpt import load_checkpoint
@@ -459,6 +461,10 @@ def main():
     tta_hflip_arg = _pop_arg(_argv, '--tta_hflip')
     tta_num_clips_arg = _pop_arg(_argv, '--num_clips_test')
     parallel_clips_arg = _pop_arg(_argv, '--parallel_clips')
+    full_video_arg = _pop_arg(_argv, '--full_video')
+    tile_chunk_size_arg = _pop_arg(_argv, '--tile_chunk_size')
+    per_frame_arg = _pop_arg(_argv, '--per_frame')
+    frame_stride_arg = _pop_arg(_argv, '--frame_stride')
 
     # Rescale mode override (eval-only CLI arg)
     eval_rescale_arg = _pop_arg(_argv, '--eval_rescale')
@@ -578,6 +584,48 @@ def main():
             json.dump(eval_config_dump, f, indent=2, default=str)
         log.info(f'Config saved: {config_dump_path}')
 
+    # Resolve full_video / parallel_clips early so dataset construction sees them.
+    def _as_bool_flag(val, default=False):
+        if val is None:
+            return bool(default)
+        return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
+
+    parallel_clips = _as_bool_flag(parallel_clips_arg, default=False)
+    if parallel_clips_arg is None:
+        parallel_clips = _as_bool_flag(
+            os.environ.get('HMF_VQA_PARALLEL_CLIPS', None), default=False
+        )
+    full_video = _as_bool_flag(full_video_arg, default=False)
+    if full_video_arg is None:
+        full_video = _as_bool_flag(os.environ.get('HMF_VQA_FULL_VIDEO', None), default=False)
+    per_frame = _as_bool_flag(per_frame_arg, default=False)
+    if per_frame_arg is None:
+        per_frame = _as_bool_flag(os.environ.get('HMF_VQA_PER_FRAME', None), default=False)
+    if full_video and per_frame:
+        raise ValueError('--full_video and --per_frame are mutually exclusive')
+    tile_chunk_size = int(tile_chunk_size_arg) if tile_chunk_size_arg is not None else 4
+    tile_chunk_size = max(1, tile_chunk_size)
+    frame_stride = int(frame_stride_arg) if frame_stride_arg is not None else 1
+    frame_stride = max(1, frame_stride)
+    if full_video or per_frame:
+        if full_video:
+            cfg['full_video'] = True
+        if per_frame:
+            cfg['per_frame'] = True
+            cfg['frame_stride'] = frame_stride
+        cfg['test_eval_mode'] = 'full'
+        cfg['batch_size'] = 1
+        cfg['test_batch_mul'] = 1.0
+        # Avoid fixed-segment caches that disagree with consecutive / sliding windows.
+        cfg['use_cvqm_npy'] = False
+        if cfg.get('frame_cache_root'):
+            if is_main_process():
+                log.info(
+                    '%s: disabling frame_cache_root (indices differ from cache)',
+                    'full_video' if full_video else 'per_frame',
+                )
+            cfg['frame_cache_root'] = None
+
     # ---- Data ----
     train_ds, val_datasets, test_datasets = build_datasets(cfg)
     _, val_loaders, test_loaders = build_dataloaders(
@@ -678,19 +726,6 @@ def main():
     enable_timing = bool(cfg.get('enable_timing', True))  # Default ON for the engine
     timing_warmup_batches = int(cfg.get('timing_warmup_batches', 2) or 0)
 
-    # Intra-video clip parallelism (eval-only). Default OFF.
-    # Accept CLI ``--parallel_clips 0/1`` or env ``HMF_VQA_PARALLEL_CLIPS=1``.
-    def _as_bool_flag(val, default=False):
-        if val is None:
-            return bool(default)
-        return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
-
-    parallel_clips = _as_bool_flag(parallel_clips_arg, default=False)
-    if parallel_clips_arg is None:
-        parallel_clips = _as_bool_flag(
-            os.environ.get('HMF_VQA_PARALLEL_CLIPS', None), default=False
-        )
-
     # ---- Resolve TTA settings ----
     tta_hflip = False
     tta_pooling = 'mean'
@@ -704,24 +739,29 @@ def main():
         tta_pool_kwargs = dict(scheme.get('pool_kwargs', {}))
         num_clips_override = scheme['num_clips']
         # Override num_clips in config to force data pipeline to sample the right number
-        cfg['num_clips_test'] = num_clips_override
+        if not full_video and not per_frame:
+            cfg['num_clips_test'] = num_clips_override
         cfg['test_eval_mode'] = 'full'  # force 'full' to use num_clips_test
         if is_main_process():
             log.info(f'TTA scheme: {tta_scheme_name} → {scheme["description"]}')
             log.info(f'  num_clips={num_clips_override}, tta_hflip={tta_hflip}, '
                      f'pooling={tta_pooling}, pool_kwargs={tta_pool_kwargs}')
+            if full_video:
+                log.info('  full_video=ON → ignoring scheme num_clips; K follows video length')
+            if per_frame:
+                log.info('  per_frame=ON → ignoring scheme num_clips; K follows frame_stride')
     else:
         # Individual TTA overrides
         if tta_hflip_arg is not None:
             tta_hflip = tta_hflip_arg.lower() in ('1', 'true', 'yes')
         if tta_pooling_arg is not None:
             tta_pooling = tta_pooling_arg
-        if tta_num_clips_arg is not None:
+        if tta_num_clips_arg is not None and not full_video and not per_frame:
             cfg['num_clips_test'] = int(tta_num_clips_arg)
             cfg['test_eval_mode'] = 'full'
 
     # If TTA scheme changed num_clips, rebuild data loaders to get the right clip count
-    if tta_scheme_name or tta_num_clips_arg:
+    if (tta_scheme_name or tta_num_clips_arg) and not full_video and not per_frame:
         if is_main_process():
             log.info(f'Rebuilding data loaders with num_clips_test={cfg.get("num_clips_test")} '
                      f'test_eval_mode={cfg.get("test_eval_mode")}')
@@ -742,6 +782,10 @@ def main():
         eval_config_dump['_tta_hflip'] = tta_hflip
         eval_config_dump['_tta_pool_kwargs'] = tta_pool_kwargs
         eval_config_dump['_parallel_clips'] = bool(parallel_clips)
+        eval_config_dump['_full_video'] = bool(full_video)
+        eval_config_dump['_per_frame'] = bool(per_frame)
+        eval_config_dump['_tile_chunk_size'] = int(tile_chunk_size)
+        eval_config_dump['_frame_stride'] = int(frame_stride)
         with open(config_dump_path, 'w') as f:
             json.dump(eval_config_dump, f, indent=2, default=str)
 
@@ -751,6 +795,16 @@ def main():
         log.info(f'AMP: {use_amp}, dry_run: {dry_run}, timing: {enable_timing}')
         log.info(f'TTA: pooling={tta_pooling}, hflip={tta_hflip}, pool_kwargs={tta_pool_kwargs}')
         log.info(f'parallel_clips: {bool(parallel_clips)}')
+        if full_video:
+            mode_name = 'B_full_video'
+        elif per_frame:
+            mode_name = 'C_per_frame'
+        else:
+            mode_name = f'A_sparse_clips(num_clips_test={cfg.get("num_clips_test", "?")})'
+        log.info(f'infer_mode: {mode_name}  (A/B/C mutually exclusive; default=A)')
+        log.info(f'full_video: {bool(full_video)} (tile_chunk_size={tile_chunk_size})')
+        log.info(f'per_frame: {bool(per_frame)} (frame_stride={frame_stride}, '
+                 f'tile_chunk_size={tile_chunk_size})')
         log.info(f'Test datasets: {list(test_loaders.keys())}')
         log.info('=' * 60)
 
@@ -770,6 +824,13 @@ def main():
                 tta_pool_kwargs=tta_pool_kwargs,
                 timing_warmup_batches=timing_warmup_batches,
                 parallel_clips=parallel_clips,
+                full_video=full_video,
+                per_frame=per_frame,
+                dataset=test_datasets.get(name),
+                tile_chunk_size=tile_chunk_size,
+                frame_stride=frame_stride,
+                output_dir=output_dir,
+                resume=True,
             )
             # Extract timing_stats from the 'all' phase metrics (set by evaluate())
             _cvqm_all_metrics = results.get('all', {})
@@ -805,6 +866,30 @@ def main():
                     metrics=results.get('all', {}),
                     phase_metrics=results,
                 )
+
+                # full_video: also dump per-clip scores for later 5-clip comparison
+                if full_video and per_video and any('clip_scores' in r for r in per_video):
+                    max_k = max((len(r.get('clip_scores') or []) for r in per_video), default=1)
+                    save_clip_scores_csv(
+                        per_video, output_dir,
+                        num_clips=max_k,
+                        filename=f'test_{name}_clip_scores.csv',
+                    )
+                    detail_path = os.path.join(output_dir, f'test_{name}_full_video_detail.json')
+                    with open(detail_path, 'w') as f:
+                        json.dump(per_video, f, indent=2, default=str)
+                    log.info(f'full_video clip scores saved: test_{name}_clip_scores.csv '
+                             f'(max_K={max_k}) + {detail_path}')
+
+                if per_frame and per_video and any('frame_scores' in r for r in per_video):
+                    save_frame_scores_csv(
+                        per_video, output_dir,
+                        filename=f'test_{name}_frame_scores.csv',
+                    )
+                    detail_path = os.path.join(output_dir, f'test_{name}_per_frame_detail.json')
+                    with open(detail_path, 'w') as f:
+                        json.dump(per_video, f, indent=2, default=str)
+                    log.info(f'per_frame scores saved: test_{name}_frame_scores.csv + {detail_path}')
 
                 # Save phase-separated metrics JSON
                 metrics_json_path = os.path.join(output_dir, f'test_{name}_metrics.json')
@@ -846,17 +931,55 @@ def main():
                         log.warning(f'Failed to plot scatter for {phase_name}: {e}')
 
         else:
-            metrics, per_video = evaluate(
-                model, loader, device, use_amp=use_amp, dry_run=dry_run,
-                dataset_name=name,
-                use_only_vif_branch=eval_use_only_vif_branch,
-                tta_hflip=tta_hflip,
-                enable_timing=enable_timing,
-                tta_pooling=tta_pooling,
-                tta_pool_kwargs=tta_pool_kwargs,
-                timing_warmup_batches=timing_warmup_batches,
-                parallel_clips=parallel_clips,
-            )
+            if per_frame:
+                metrics, per_video = evaluate_per_frame(
+                    model,
+                    test_datasets[name],
+                    device,
+                    use_amp=use_amp,
+                    dry_run=dry_run,
+                    dataset_name=name,
+                    use_only_vif_branch=eval_use_only_vif_branch,
+                    enable_timing=enable_timing,
+                    tta_pooling=tta_pooling,
+                    tta_pool_kwargs=tta_pool_kwargs,
+                    return_frame_scores=True,
+                    tile_chunk_size=tile_chunk_size,
+                    parallel_clips=parallel_clips,
+                    frame_stride=frame_stride,
+                    output_dir=output_dir,
+                    resume=True,
+                )
+            elif full_video:
+                metrics, per_video = evaluate_full_video(
+                    model,
+                    test_datasets[name],
+                    device,
+                    use_amp=use_amp,
+                    dry_run=dry_run,
+                    dataset_name=name,
+                    use_only_vif_branch=eval_use_only_vif_branch,
+                    enable_timing=enable_timing,
+                    tta_pooling=tta_pooling,
+                    tta_pool_kwargs=tta_pool_kwargs,
+                    return_clip_scores=True,
+                    tile_chunk_size=tile_chunk_size,
+                    parallel_clips=parallel_clips,
+                    output_dir=output_dir,
+                    resume=True,
+                )
+            else:
+                metrics, per_video = evaluate(
+                    model, loader, device, use_amp=use_amp, dry_run=dry_run,
+                    dataset_name=name,
+                    use_only_vif_branch=eval_use_only_vif_branch,
+                    tta_hflip=tta_hflip,
+                    enable_timing=enable_timing,
+                    tta_pooling=tta_pooling,
+                    tta_pool_kwargs=tta_pool_kwargs,
+                    timing_warmup_batches=timing_warmup_batches,
+                    parallel_clips=parallel_clips,
+                )
             # Extract timing_stats
             _timing_stats = metrics.pop('timing_stats', None)
             if _timing_stats:
@@ -870,6 +993,15 @@ def main():
                          f'KRCC={metrics.get("KRCC", 0):.4f}  '
                          f'RMSE={metrics.get("RMSE", 0):.4f}')
                 save_inference_csv(per_video, output_dir, f'test_{name}_results.csv')
+                if per_frame and per_video and any('frame_scores' in r for r in per_video):
+                    save_frame_scores_csv(
+                        per_video, output_dir,
+                        filename=f'test_{name}_frame_scores.csv',
+                    )
+                    detail_path = os.path.join(output_dir, f'test_{name}_per_frame_detail.json')
+                    with open(detail_path, 'w') as f:
+                        json.dump(per_video, f, indent=2, default=str)
+                    log.info(f'per_frame scores saved: test_{name}_frame_scores.csv + {detail_path}')
                 if _timing_stats:
                     timing_json_path = os.path.join(output_dir, f'test_{name}_timing.json')
                     with open(timing_json_path, 'w') as f:

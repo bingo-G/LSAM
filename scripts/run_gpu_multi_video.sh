@@ -14,7 +14,7 @@
 #
 # The manifest is a CSV with columns:
 #   dis_path,ref_path,width,height,bitdepth,pixel_format,video_id[,mos]
-# (only dis_path is strictly required; see README section 2.3).
+# (dis_path and ref_path are required; see README section 2.2).
 # Both modes produce identical scores.
 # =============================================================================
 set -euo pipefail
